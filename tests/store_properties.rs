@@ -1,0 +1,200 @@
+use agent_post::{
+    kernel::{Kind, Principal},
+    store::{PostInput, Store},
+};
+use std::path::Path;
+use uuid::Uuid;
+
+fn principal(name: &str) -> Principal {
+    Principal::parse(&format!("pi:{name}")).unwrap()
+}
+fn input(target: &str, mentions: &[&str]) -> PostInput {
+    PostInput {
+        id: Uuid::new_v4(),
+        target: target.into(),
+        body: "literal @somebody\nwork".into(),
+        mentions: mentions.iter().map(|s| s.to_string()).collect(),
+        reply_to: None,
+        watch: false,
+    }
+}
+fn join(store: &mut Store, who: &Principal, room: &str) -> String {
+    store.join(who, room, 10, false).unwrap()["address"]
+        .as_str()
+        .unwrap()
+        .into()
+}
+
+#[test]
+fn attention_pages_are_scoped_prefixes_across_room_membership_changes() {
+    for mask in 0..16 {
+        let (a, b, c) = (principal("a"), principal("b"), principal("c"));
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        let mut expected = Vec::new();
+        for room in ["red", "blue"] {
+            join(&mut store, &a, room);
+        }
+        let b_address = join(&mut store, &b, "red");
+        assert_eq!(join(&mut store, &b, "blue"), b_address);
+        join(&mut store, &c, "blue");
+        for index in 0..4 {
+            let room = if mask & (1 << index) == 0 {
+                "red"
+            } else {
+                "blue"
+            };
+            let request = input(room, &[&b_address]);
+            expected.push((room, request.id.to_string()));
+            store.post(&a, request, 12, false).unwrap();
+        }
+        let (old, old_token) = store.peek(&b, 1).unwrap();
+        assert_eq!(old.page.items[0].id, expected[0].1);
+        assert_eq!(
+            store.accept(&c, &old_token, 13).unwrap_err().kind,
+            Kind::PermissionDenied
+        );
+        store.leave(&b, "red", 14, false).unwrap();
+        assert_eq!(
+            store.history(Some(&b), "red", 0, 10).unwrap_err().kind,
+            Kind::PermissionDenied
+        );
+        let wanted: Vec<_> = expected
+            .iter()
+            .filter(|(room, _)| *room == "blue")
+            .map(|(_, id)| id)
+            .collect();
+        assert_eq!(store.unread(&b).unwrap(), wanted.len() as i64);
+        assert_eq!(join(&mut store, &b, "red"), b_address);
+        assert!(
+            store
+                .history(Some(&b), "red", 0, 10)
+                .unwrap()
+                .items
+                .iter()
+                .any(|post| post.author == "system")
+        );
+        for id in wanted {
+            let (page, token) = store.peek(&b, 1).unwrap();
+            assert_eq!(&page.page.items[0].id, id);
+            assert_eq!(store.accept(&b, &token, 15).unwrap()["changed"], true);
+        }
+        assert_eq!(store.unread(&b).unwrap(), 0);
+        if mask != 0 {
+            assert_eq!(store.accept(&b, &old_token, 16).unwrap()["changed"], false);
+        }
+        assert_eq!(store.unread(&b).unwrap(), 0);
+    }
+}
+
+#[test]
+fn post_is_atomic_idempotent_and_survives_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("post.db");
+    let (a, b, c) = (principal("a"), principal("b"), principal("c"));
+    let mut store = Store::open(&path).unwrap();
+    join(&mut store, &a, "red");
+    let b_address = join(&mut store, &b, "red");
+    let c_address = join(&mut store, &c, "elsewhere");
+    let before = store.head().unwrap();
+    let invalid = input(&format!("@{b_address}"), &[&c_address]);
+    assert_eq!(
+        store.post(&a, invalid, 20, false).unwrap_err().kind,
+        Kind::PermissionDenied
+    );
+    assert_eq!(store.head().unwrap(), before);
+    assert_eq!(
+        store.snapshot().unwrap()["rooms"].as_array().unwrap().len(),
+        2
+    );
+    let request = input(&format!("@{b_address}"), &[]);
+    assert_eq!(
+        store.post(&a, request.clone(), 20, true).unwrap()["changed"],
+        true
+    );
+    assert_eq!(store.head().unwrap(), before);
+    let original = store.post(&a, request.clone(), 20, false).unwrap();
+    let committed = store.head().unwrap();
+    assert!(committed > before);
+    drop(store);
+    let mut store = Store::open(&path).unwrap();
+    let repeat = store.post(&a, request.clone(), 21, false).unwrap();
+    assert_eq!(repeat["id"], original["id"]);
+    assert_eq!(repeat["duplicate"], true);
+    assert_eq!(
+        store
+            .get(Some(&c), &request.id.to_string())
+            .unwrap_err()
+            .kind,
+        Kind::NotFound
+    );
+    let mut different = request.clone();
+    different.body = "different".into();
+    assert_eq!(
+        store.post(&a, different, 21, false).unwrap_err().kind,
+        Kind::Conflict
+    );
+    assert_eq!(
+        store.post(&c, request, 21, false).unwrap_err().kind,
+        Kind::Conflict
+    );
+    assert_eq!(store.head().unwrap(), committed);
+    assert_eq!(store.unread(&b).unwrap(), 1);
+}
+
+#[test]
+fn notice_follows_grace_and_watch_without_inferring_from_replies() {
+    for utterance in [false, true] {
+        let (a, b, c) = (principal("a"), principal("b"), principal("c"));
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        let a_address = join(&mut store, &a, "red");
+        let b_address = join(&mut store, &b, "red");
+        let c_address = join(&mut store, &c, "red");
+        join(&mut store, &b, "blue");
+        join(&mut store, &c, "blue");
+        store.watch(&c, &b_address, false, 10, false).unwrap();
+        store
+            .post(&a, input("red", &[&b_address]), 20, false)
+            .unwrap();
+        if utterance {
+            store
+                .post(&b, input("red", &[&a_address]), 21, false)
+                .unwrap();
+        }
+        store.attached(&b, 30).unwrap();
+        store.detached(&b, 40).unwrap();
+        store.depart_due(49, 10).unwrap();
+        assert_eq!(store.unread(&c).unwrap(), 0);
+        store.attached(&b, 49).unwrap();
+        store.depart_due(50, 10).unwrap();
+        assert_eq!(store.unread(&c).unwrap(), 0);
+        store.boot(60).unwrap();
+        store.depart_due(70, 10).unwrap();
+        store.depart_due(80, 10).unwrap();
+        for (room, mentions) in [
+            ("red", vec![a_address.as_str(), c_address.as_str()]),
+            ("blue", vec![c_address.as_str()]),
+        ] {
+            let notices: Vec<_> = store
+                .history(None, room, 0, 10)
+                .unwrap()
+                .items
+                .into_iter()
+                .filter(|p| p.author == "system")
+                .collect();
+            assert_eq!(notices.len(), 1);
+            for recipient in mentions {
+                assert!(notices[0].mentions.iter().any(|item| item == recipient));
+            }
+        }
+        store.leave(&b, "red", 81, false).unwrap();
+        assert_eq!(store.history(None, "blue", 0, 10).unwrap().items.len(), 1);
+        let after = store
+            .history(None, "red", 0, 10)
+            .unwrap()
+            .items
+            .pop()
+            .unwrap();
+        assert!(after.body.contains("left the room"));
+        assert!(after.mentions.contains(&a_address));
+    }
+}
