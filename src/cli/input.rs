@@ -29,7 +29,6 @@ struct Structured {
     watch: Option<bool>,
     body: Option<String>,
     file: Option<String>,
-    confirm: Option<String>,
     idempotency_key: Option<String>,
 }
 
@@ -50,8 +49,7 @@ impl AddressList {
 }
 
 pub struct Post {
-    pub target: String,
-    pub confirmation: Option<String>,
+    target: String,
     pub body: Body,
     mentions: Vec<String>,
     reply_to: Option<Uuid>,
@@ -255,7 +253,6 @@ impl Post {
             .map(kernel::post_id)
             .transpose()?
             .unwrap_or_else(Uuid::new_v4);
-        let confirmation = scalar(args, "confirm", structured.confirm)?;
         if args.has("watch") && structured.watch.is_some() {
             return Err(Fault::usage("Supply watch either in --input or as a flag."));
         }
@@ -291,7 +288,6 @@ impl Post {
         };
         Ok(Self {
             target,
-            confirmation,
             body,
             mentions,
             reply_to,
@@ -307,11 +303,8 @@ impl Post {
         kernel::body(&body)?;
         let after_prompt = if prompted {
             Some(format!(
-                "ap post {}{} --body {}",
+                "ap post {} --body {}",
                 self.target,
-                self.confirmation
-                    .as_ref()
-                    .map_or_else(String::new, |room| format!(" --confirm {room}")),
                 shell_quote(&body)
             ))
         } else {

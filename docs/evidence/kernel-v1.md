@@ -46,10 +46,10 @@ cargo test --locked --test sep3415 -- --nocapture
 ## CLI contract
 
 ```text
-verify-cli-contract: PASS (115 checks)
+verify-cli-contract: PASS (110 checks)
 ```
 
-The profile covers missing arguments, JSON stream purity, hostile IDs, pretty-mode errors, named confirmation, unattended guard refusal, offline discovery and empty state after preflight checks. The gate uses Bash 5.3 on this host because the script requires Bash 4.2 or newer.
+The profile covers missing arguments, JSON stream purity, hostile IDs, pretty-mode errors, offline discovery and empty state after preflight checks. The binary tests also send a local room post and a DM while the harness is marked unattended. The gate uses Bash 5.3 on this host because the script requires Bash 4.2 or newer.
 
 ```sh
 cargo test --workspace --locked

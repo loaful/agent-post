@@ -71,7 +71,8 @@ fn response(data: Value, args: &Args) -> Action {
 fn wrap_schema() -> Value {
     let mut schema = wire::openrpc();
     schema["cli"] = json!({"name":"ap","version":1,"error_stream":"stdout_json_envelope","human_error_stream":"stderr",
-        "commands":registry::COMMANDS.iter().map(registry::Command::schema).collect::<Vec<_>>()});
+        "commands":registry::COMMANDS.iter().map(registry::Command::schema).collect::<Vec<_>>(),
+        "attention_read":{"acceptance":"flush_then_accept","emitted_unconfirmed_exit":1,"reconcile":"ap status"}});
     schema
 }
 
@@ -129,7 +130,6 @@ pub fn dispatch(invocation: Invocation, meta: &mut Meta) -> Result<Action> {
     let post = if command.verb == Verb::Post {
         let post = input::Post::parse(&mut args)?;
         post.validate_source()?;
-        command.guard(&args, &post.target, post.confirmation.as_deref())?;
         Some(post.request()?)
     } else {
         None

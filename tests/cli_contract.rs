@@ -133,7 +133,7 @@ fn preflight_schema_and_skill_work_from_empty_state() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|cmd| cmd["name"] == "post" && cmd["confirmation_tier"] == "outward")
+            .any(|cmd| cmd["name"] == "post" && cmd["confirmation_tier"] == "recoverable")
     );
     assert_eq!(ap.run("", &["schema", "errors"])["data"]["143"], "sigterm");
     assert_eq!(
@@ -166,17 +166,6 @@ fn preflight_schema_and_skill_work_from_empty_state() {
             .unwrap()
             .contains("body")
     );
-    let guarded = assert_json(
-        ap.command(
-            "alice",
-            &["post", "team", "--confirm", "team", "--body", "x"],
-        )
-        .env("AP_UNATTENDED", "1")
-        .output()
-        .unwrap(),
-        6,
-    );
-    assert_eq!(guarded["error"]["code"], "guard_denied");
     let ambiguous = assert_json(
         ap.command("a", &["join", "team"])
             .env("CODEX_THREAD_ID", "other")
@@ -229,16 +218,14 @@ fn posts_preview_retry_fence_and_flush_before_accept() {
     let preview = ap.run("alice", &["post", "--input", &request, "--dry-run"]);
     assert_eq!(preview["data"]["changed"], true);
     assert_eq!(ap.run("bob", &["status"])["meta"]["unread"], 0);
-    assert_eq!(
-        assert_json(
-            ap.command("alice", &["post", "--input", &request])
-                .output()
-                .unwrap(),
-            2
-        )["error"]["code"],
-        "confirmation_required"
+    let posted = assert_json(
+        ap.command("alice", &["post", "--input", &request])
+            .env("ME_UNATTENDED", "1")
+            .env("AP_UNATTENDED", "1")
+            .output()
+            .unwrap(),
+        0,
     );
-    let posted = ap.run("alice", &["post", "--input", &request, "--confirm", "team"]);
     assert_eq!(posted["data"]["changed"], true);
     let duplicate = ap.run(
         "alice",
@@ -251,8 +238,6 @@ fn posts_preview_retry_fence_and_flush_before_accept() {
             &intent,
             "--to",
             &recipient,
-            "--confirm",
-            "team",
         ],
     );
     assert_eq!(duplicate["data"]["duplicate"], true);
@@ -261,8 +246,6 @@ fn posts_preview_retry_fence_and_flush_before_accept() {
             "alice",
             &[
                 "post",
-                "--confirm",
-                "team",
                 "team",
                 "--body",
                 "different",
@@ -302,7 +285,8 @@ fn posts_preview_retry_fence_and_flush_before_accept() {
             .unwrap()
             .starts_with("````text\n")
     );
-    assert_eq!(consumed["meta"]["unread_after_accept"], 0);
+    assert_eq!(consumed["meta"]["expected_unread_after_accept"], 0);
+    assert_eq!(consumed["data"]["acceptance"], "after_flush");
     assert_eq!(ap.run("bob", &["status"])["meta"]["unread"], 0);
     let history = ap.run("bob", &["read", "--room", "team", "--fields", "id"]);
     assert_eq!(history["data"]["items"], json!([{"id":intent}]));
@@ -326,19 +310,7 @@ fn cli_wait_uses_attention_and_cancels_without_presence() {
         .spawn()
         .unwrap();
     thread::sleep(Duration::from_millis(50));
-    let posted = ap.run(
-        "alice",
-        &[
-            "post",
-            "team",
-            "--confirm",
-            "team",
-            "--to",
-            &bob,
-            "--",
-            "--literal",
-        ],
-    );
+    let posted = ap.run("alice", &["post", "team", "--to", &bob, "--", "--literal"]);
     assert_eq!(
         posted["data"]["targets"][0]["reachability"]["state"],
         "unknown"
@@ -371,6 +343,7 @@ fn post_supports_stdin_file_and_trace_priority() {
     let address = format!("@{}", ap.join("bob"));
     let mut input = ap
         .command("alice", &["post", &address])
+        .env("ME_UNATTENDED", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

@@ -50,7 +50,7 @@ impl Format {
                         }
                     }
                 }
-                "--body" | "--file" | "--input" | "--to" | "--confirm" => {
+                "--body" | "--file" | "--input" | "--to" => {
                     args.next();
                 }
                 _ => {}
@@ -63,15 +63,15 @@ impl Format {
 #[derive(Default)]
 pub struct Meta {
     pub unread: Option<i64>,
-    pub unread_after_accept: Option<i64>,
+    pub expected_unread_after_accept: Option<i64>,
 }
 
 impl Meta {
     fn json(&self, trace_id: Option<&str>) -> Value {
         let mut meta =
             json!({"unread":self.unread.unwrap_or_default(),"unread_known":self.unread.is_some()});
-        if let Some(unread) = self.unread_after_accept {
-            meta["unread_after_accept"] = json!(unread);
+        if let Some(unread) = self.expected_unread_after_accept {
+            meta["expected_unread_after_accept"] = json!(unread);
         }
         if let Some(trace_id) = trace_id {
             meta["trace_id"] = json!(trace_id);
@@ -117,7 +117,6 @@ const ERROR_KINDS: &[Kind] = &[
     Kind::GuardDenied,
     Kind::ResourceLocked,
     Kind::Unsupported,
-    Kind::ConfirmationRequired,
     Kind::Panic,
     Kind::Interrupted,
     Kind::Terminated,
@@ -126,7 +125,7 @@ const ERROR_KINDS: &[Kind] = &[
 pub fn exit_for(kind: Kind) -> u8 {
     match kind {
         Kind::Runtime | Kind::ResourceLocked | Kind::Panic => 1,
-        Kind::Usage | Kind::Unsupported | Kind::ConfirmationRequired => 2,
+        Kind::Usage | Kind::Unsupported => 2,
         Kind::PermissionDenied => 3,
         Kind::NotFound => 4,
         Kind::Conflict => 5,
@@ -167,7 +166,7 @@ fn hint(kind: Kind, verb: Option<&str>) -> (&'static str, Option<String>, bool, 
         ))
     };
     match kind {
-        Kind::Usage | Kind::Unsupported | Kind::ConfirmationRequired => (
+        Kind::Usage | Kind::Unsupported => (
             "Inspect the command's supported arguments.",
             help(),
             false,
@@ -276,8 +275,10 @@ fn unread_text(meta: &Meta) -> String {
         .unread
         .map_or_else(|| "unknown".into(), |n| n.to_string());
     let after = meta
-        .unread_after_accept
-        .map_or_else(String::new, |count| format!(" ({count} after acceptance)"));
+        .expected_unread_after_accept
+        .map_or_else(String::new, |count| {
+            format!(" ({count} expected after acceptance)")
+        });
     format!("Unread: {unread}{after}")
 }
 
@@ -386,6 +387,10 @@ fn run(
             )
         }
     };
+    if emitted && format == Format::Json {
+        // An emitted attention page cannot be recalled or followed by a second envelope.
+        return ExitCode::from(1);
+    }
     if !emitted || format == Format::Pretty {
         let _ = emit(Err(&error), format, &meta, trace.as_deref(), verb);
     }

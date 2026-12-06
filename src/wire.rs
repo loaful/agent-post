@@ -132,7 +132,7 @@ pub fn protocol_error(id: Option<&Id>, code: i64, message: &str) -> Value {
 
 pub fn fault(id: &Id, error: &Fault, event: bool) -> Value {
     let code = match error.kind {
-        Kind::Usage | Kind::ConfirmationRequired => -32602,
+        Kind::Usage => -32602,
         Kind::PermissionDenied if event => -32024,
         Kind::NotFound if event => -32023,
         Kind::Unsupported if event => -32026,

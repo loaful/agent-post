@@ -1,4 +1,4 @@
-use crate::kernel::{self, Fault, Kind as FaultKind, Result};
+use crate::kernel::{self, Fault, Result};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -241,7 +241,6 @@ pub enum Effect {
     ReadOnly,
     Undoable,
     Recoverable,
-    Outward,
 }
 
 impl Effect {
@@ -250,7 +249,6 @@ impl Effect {
             Self::ReadOnly => "none",
             Self::Undoable => "undoable",
             Self::Recoverable => "recoverable",
-            Self::Outward => "outward",
         }
     }
 }
@@ -358,7 +356,7 @@ pub const COMMANDS: &[Command] = &[
         Post,
         "post",
         "post <room|@address>",
-        "Send a post. Use --confirm <room> for room sends.",
+        "Send a post to a local room or session.",
         Some(TARGET),
         &[
             Argument::flag(
@@ -388,18 +386,13 @@ pub const COMMANDS: &[Command] = &[
                 Kind::PostId,
                 "Reuse this UUID for the same send intent."
             ),
-            Argument::flag(
-                "confirm",
-                Kind::Target,
-                "Confirm the exact team room receiving the post."
-            ),
         ],
-        Outward,
+        Recoverable,
         false,
         true,
         [
             "ap post @pi-1234 --body 'Ready for review'",
-            "ap post team-alpha --confirm team-alpha --to @pi-1234 --body 'Ready for review'",
+            "ap post team-alpha --to @pi-1234 --body 'Ready for review'",
             "cat request.json | ap post --input - --dry-run"
         ]
     ),
@@ -624,28 +617,6 @@ impl Command {
             "flags":self.flags().map(Argument::schema).collect::<Vec<_>>(),"examples":self.examples,
             "mutating":!matches!(self.effect,Effect::ReadOnly),"idempotent":self.idempotent,
             "supports_dry_run":self.preview,"confirmation_tier":self.effect.tier()})
-    }
-
-    pub fn guard(&self, args: &Args, target: &str, confirm: Option<&str>) -> Result<()> {
-        if !matches!(self.effect, Effect::Outward) || args.has("dry-run") {
-            return Ok(());
-        }
-        if ["AP_UNATTENDED", "ME_UNATTENDED"]
-            .iter()
-            .any(|name| std::env::var(name).as_deref() == Ok("1"))
-        {
-            return Err(Fault::new(
-                FaultKind::GuardDenied,
-                "An unattended process may preview an outward post with --dry-run.",
-            ));
-        }
-        if (!target.starts_with('@') || confirm.is_some()) && confirm != Some(target) {
-            return Err(Fault::new(
-                FaultKind::ConfirmationRequired,
-                "Use --confirm followed by the exact room name to send a room post.",
-            ));
-        }
-        Ok(())
     }
 }
 

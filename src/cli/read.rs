@@ -90,7 +90,7 @@ pub fn run(
     if peek {
         meta.unread = page["unread"].as_i64();
         if accept_token.is_some() {
-            meta.unread_after_accept = Some(
+            meta.expected_unread_after_accept = Some(
                 page["total"].as_i64().unwrap_or(0).saturating_sub(
                     page["items"]
                         .as_array()
@@ -98,7 +98,11 @@ pub fn run(
                 ),
             );
         }
-        page["changed"] = json!(accept_token.is_some());
+        page["acceptance"] = json!(if accept_token.is_some() {
+            "after_flush"
+        } else {
+            "skipped"
+        });
         if !args.has("peek") && !preview && page["truncated"] == true {
             page["continue_command"] = json!("ap read");
         }

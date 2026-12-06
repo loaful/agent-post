@@ -21,7 +21,6 @@ pub enum Kind {
     GuardDenied,
     ResourceLocked,
     Unsupported,
-    ConfirmationRequired,
     Panic,
     Interrupted,
     Terminated,
