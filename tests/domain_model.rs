@@ -17,7 +17,7 @@ struct World {
     count: usize,
     joined_after: [[Option<usize>; SESSIONS]; ROOMS],
     accepted: [usize; SESSIONS],
-    issued: [Option<(usize, usize)>; SESSIONS],
+    issued: [[Option<(usize, usize)>; 2]; SESSIONS],
     watching: bool,
     detached: Option<bool>,
     notices: [u8; ROOMS],
@@ -27,7 +27,7 @@ struct World {
 enum Command {
     Commit,
     Peek(usize),
-    Accept(usize),
+    Accept(usize, usize),
     Leave(usize, usize),
     Rejoin(usize, usize),
     Watch,
@@ -52,7 +52,7 @@ impl World {
             count: 0,
             joined_after: [[Some(0); SESSIONS]; ROOMS],
             accepted: [0; SESSIONS],
-            issued: [None; SESSIONS],
+            issued: [[None; 2]; SESSIONS],
             watching: false,
             detached: None,
             notices: [0; ROOMS],
@@ -95,10 +95,11 @@ impl World {
                 self.count += 1;
             }
             Command::Peek(who) => {
-                self.issued[who] = Some((self.accepted[who], self.next_unread(who)?));
+                self.issued[who][1] = self.issued[who][0];
+                self.issued[who][0] = Some((self.accepted[who], self.next_unread(who)?));
             }
-            Command::Accept(who) => {
-                let (lower, upper) = self.issued[who]?;
+            Command::Accept(who, slot) => {
+                let (lower, upper) = self.issued[who][slot]?;
                 let end = if skip { self.count } else { upper };
                 let new =
                     accept_position(position(self.accepted[who]), position(lower), position(end))
@@ -145,7 +146,11 @@ fn explore(skip: bool) -> Result<usize, Vec<Command>> {
         Command::Grace,
     ];
     for who in 0..SESSIONS {
-        operations.extend([Command::Peek(who), Command::Accept(who)]);
+        operations.extend([
+            Command::Peek(who),
+            Command::Accept(who, 0),
+            Command::Accept(who, 1),
+        ]);
         for room in 0..ROOMS {
             operations.extend([Command::Leave(who, room), Command::Rejoin(who, room)]);
         }
@@ -163,8 +168,8 @@ fn explore(skip: bool) -> Result<usize, Vec<Command>> {
             };
             let mut path = path.clone();
             path.push(cmd);
-            if let Command::Accept(who) = cmd {
-                let (_, issued_upper) = world.issued[who].unwrap();
+            if let Command::Accept(who, slot) = cmd {
+                let (_, issued_upper) = world.issued[who][slot].unwrap();
                 if next.accepted[who] != world.accepted[who].max(issued_upper) {
                     return Err(path);
                 }
@@ -207,6 +212,6 @@ fn explores_three_sessions_two_rooms_four_posts() {
 #[test]
 fn negative_control_rejects_skip_ahead() {
     let path = explore(true).expect_err("skipping unissued posts must be detected");
-    assert!(matches!(path.last(), Some(Command::Accept(_))));
+    assert!(matches!(path.last(), Some(Command::Accept(_, _))));
     eprintln!("skip-ahead witness: {path:?}");
 }

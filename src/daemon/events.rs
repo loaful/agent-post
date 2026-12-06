@@ -423,7 +423,8 @@ pub struct Stream {
 
 #[cfg(test)]
 mod tests {
-    use super::Fence;
+    use super::super::Outgoing;
+    use super::{Fence, json};
     use std::collections::{HashSet, VecDeque};
 
     #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -477,7 +478,14 @@ mod tests {
                         if next.active != Some(generation) && !allow_stale {
                             fence.cancel();
                         }
-                        if callback.live() && next.active != Some(generation) {
+                        if (Outgoing {
+                            value: json!(generation),
+                            fence: Some(callback),
+                        })
+                        .live_value()
+                        .is_some()
+                            && next.active != Some(generation)
+                        {
                             return Err(trace);
                         }
                         next.pending[generation] = false;

@@ -252,3 +252,25 @@ fn notice_recipients_match_the_attention_model_after_fetch_and_leave() {
         assert!(!notice.mentions.contains(&bob_address));
     }
 }
+
+#[test]
+fn operator_snapshot_fetches_current_state_independent_of_post_history() {
+    let mut store = Store::open(Path::new(":memory:")).unwrap();
+    let alice = principal("alice");
+    join(&mut store, &alice, "red");
+    let before = store.snapshot().unwrap();
+    for at in 0..6000 {
+        store.post(&alice, input("red", &[]), at, false).unwrap();
+    }
+    let after = store.snapshot().unwrap();
+    assert_eq!(before["rooms"], after["rooms"]);
+    assert_eq!(before["members"], after["members"]);
+    assert!(
+        after["watermark"]["rev"].as_i64().unwrap() > before["watermark"]["rev"].as_i64().unwrap()
+    );
+    assert!(
+        serde_json::to_vec(&after).unwrap().len() < 8192,
+        "snapshot must be independent of the unbounded post log"
+    );
+    assert_eq!(store.history(None, "red", 0, 1).unwrap().total, 6000);
+}

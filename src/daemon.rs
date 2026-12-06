@@ -131,6 +131,15 @@ struct Outgoing {
     fence: Option<Fence>,
 }
 
+impl Outgoing {
+    fn live_value(self) -> Option<Value> {
+        self.fence
+            .as_ref()
+            .is_none_or(Fence::live)
+            .then_some(self.value)
+    }
+}
+
 enum Input {
     Frame(Connection, Vec<u8>),
     Disconnected(Connection),
@@ -351,13 +360,17 @@ impl Hub {
             "events/poll" | "events/stream" => {
                 let push = method == "events/stream";
                 let request = wire::params::<Subscribe>(args)?.resolve(peer, push)?;
-                if let Some(who) = request.topic.host(peer) {
-                    self.presence.attach(who, push, &mut self.store)?;
-                }
                 if !push {
-                    return Ok(Some(self.codec.poll(&self.store, &request)?));
+                    let result = self.codec.poll(&self.store, &request)?;
+                    if let Some(who) = request.topic.host(peer) {
+                        self.presence.attach(who, false, &mut self.store)?;
+                    }
+                    return Ok(Some(result));
                 }
                 let (position, truncated) = self.codec.resolve(&self.store, &request)?;
+                if let Some(who) = request.topic.host(peer) {
+                    self.presence.attach(who, true, &mut self.store)?;
+                }
                 let stream = Stream {
                     topic: request.topic,
                     position,
@@ -526,10 +539,10 @@ async fn socket_task(
         let _ = input.send(Input::Disconnected(id)).await;
     };
     let output = async {
-        while let Some(Outgoing { value, fence }) = outgoing.recv().await {
-            if fence.as_ref().is_some_and(|fence| !fence.live()) {
+        while let Some(frame) = outgoing.recv().await {
+            let Some(value) = frame.live_value() else {
                 continue;
-            }
+            };
             let mut line = serde_json::to_vec(&value).expect("Value is serializable");
             line.push(b'\n');
             if !matches!(
