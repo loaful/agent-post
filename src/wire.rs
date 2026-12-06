@@ -132,11 +132,11 @@ pub fn protocol_error(id: Option<&Id>, code: i64, message: &str) -> Value {
 
 pub fn fault(id: &Id, error: &Fault, event: bool) -> Value {
     let code = match error.kind {
-        Kind::Usage => -32602,
+        Kind::Usage | Kind::ConfirmationRequired => -32602,
         Kind::PermissionDenied if event => -32024,
         Kind::NotFound if event => -32023,
         Kind::Unsupported if event => -32026,
-        Kind::Runtime => -32603,
+        Kind::Runtime | Kind::Panic | Kind::Interrupted | Kind::Terminated => -32603,
         Kind::PermissionDenied => -32003,
         Kind::NotFound => -32004,
         Kind::Conflict => -32005,
@@ -250,7 +250,7 @@ const METHODS: &[Method] = &[
     Method {
         name: "ap.peek",
         summary: "Issue one contiguous attention page",
-        fields: &["limit"],
+        fields: &["limit", "cursor"],
     },
     Method {
         name: "ap.accept",
@@ -266,6 +266,11 @@ const METHODS: &[Method] = &[
         name: "ap.history",
         summary: "Read a room history page",
         fields: &["room!", "after", "limit"],
+    },
+    Method {
+        name: "ap.unread",
+        summary: "Read the caller's current attention count",
+        fields: &[],
     },
     Method {
         name: "ap.status",

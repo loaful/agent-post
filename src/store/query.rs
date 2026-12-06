@@ -33,9 +33,23 @@ impl Store {
     }
 
     pub fn peek(&self, principal: &Principal, limit: i64) -> Result<(Peek, IssuedPage)> {
+        self.peek_after(principal, limit, None)
+    }
+
+    pub fn peek_after(
+        &self,
+        principal: &Principal,
+        limit: i64,
+        after: Option<Position>,
+    ) -> Result<(Peek, IssuedPage)> {
         let id = principal.as_str();
-        let lower = cursor(&self.db, id)?;
-        let total = self.unread(principal)?;
+        let current = cursor(&self.db, id)?;
+        let lower = after.map_or(current, |position| position.max(current));
+        let total = self.db.query_row(
+            &format!("SELECT count(*) {ATTENTION} {AFTER}"),
+            params![id, lower.rev, lower.ordinal],
+            |row| row.get(0),
+        )?;
         let sql = format!(
             "SELECT {POST_FIELDS} {ATTENTION} {AUTHOR} {AFTER} ORDER BY p.rev,p.ordinal LIMIT ?4"
         );

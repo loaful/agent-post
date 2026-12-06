@@ -274,3 +274,61 @@ fn operator_snapshot_fetches_current_state_independent_of_post_history() {
     );
     assert_eq!(store.history(None, "red", 0, 1).unwrap().total, 6000);
 }
+
+#[test]
+fn permanent_addresses_and_commit_positions_survive_session_rejoins() {
+    let mut store = Store::open(Path::new(":memory:")).unwrap();
+    let mut issued = std::collections::BTreeSet::new();
+    let mut previous = store.head().unwrap();
+    for index in 0..64 {
+        let who = principal(&format!("session-{index}"));
+        let address = join(&mut store, &who, "red");
+        assert!(
+            issued.insert(address.clone()),
+            "a new session re-used {address}"
+        );
+        let join_position = store.head().unwrap();
+        assert!(join_position > previous);
+        store.leave(&who, "red", index, false).unwrap();
+        let leave_position = store.head().unwrap();
+        assert!(leave_position > join_position);
+        assert_eq!(join(&mut store, &who, "red"), address);
+        let rejoin = store.head().unwrap();
+        assert!(rejoin > leave_position);
+        let result = store.post(&who, input("red", &[]), index, false).unwrap();
+        let id = result["id"].as_str().unwrap();
+        let committed = store.head().unwrap();
+        assert!(committed > rejoin);
+        assert_eq!(
+            store.get(Some(&who), id).unwrap()["body"],
+            "literal @somebody\nwork"
+        );
+        previous = committed;
+    }
+    let facts = store.facts(Default::default(), 1000).unwrap();
+    assert!(
+        facts
+            .windows(2)
+            .all(|pair| pair[0].position < pair[1].position)
+    );
+}
+
+#[test]
+fn leave_emits_one_notice_in_the_selected_room() {
+    let mut store = Store::open(Path::new(":memory:")).unwrap();
+    let (alice, bob) = (principal("alice"), principal("bob"));
+    let alice_address = join(&mut store, &alice, "red");
+    let bob_address = join(&mut store, &bob, "red");
+    join(&mut store, &alice, "blue");
+    join(&mut store, &bob, "blue");
+    store
+        .post(&alice, input("red", &[&bob_address]), 50, false)
+        .unwrap();
+    store.leave(&bob, "red", 60, false).unwrap();
+    store.leave(&bob, "red", 61, false).unwrap();
+    let red = store.history(Some(&alice), "red", 0, 10).unwrap();
+    assert_eq!(red.total, 2);
+    assert_eq!(red.items[1].author, "system");
+    assert_eq!(red.items[1].mentions, [alice_address]);
+    assert_eq!(store.history(Some(&alice), "blue", 0, 10).unwrap().total, 0);
+}

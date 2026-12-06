@@ -51,6 +51,7 @@ impl Service {
     fn start(&mut self) {
         let child = self
             .command("daemon")
+            .arg("--foreground")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .spawn()
@@ -258,6 +259,8 @@ fn sep3415_stdio_discovery_binding_replay_and_cancellation() {
         json!({})
     );
     assert!(discovery["capabilities"].get("tools").is_none());
+    eprintln!("MCP discover <- {discovery}");
+
     assert_eq!(
         host.peer.response("initialize", json!({}))["error"]["code"],
         -32601
@@ -266,6 +269,7 @@ fn sep3415_stdio_discovery_binding_replay_and_cancellation() {
     assert_eq!(descriptor["resultType"], "complete");
     assert_eq!(descriptor["events"].as_array().unwrap().len(), 1);
     assert_eq!(descriptor["events"][0]["name"], "wake");
+    eprintln!("MCP list <- {descriptor}");
     assert_eq!(
         descriptor["events"][0]["payloadSchema"]["properties"]["hint"]["const"],
         "run: ap read"
@@ -296,6 +300,10 @@ fn sep3415_stdio_discovery_binding_replay_and_cancellation() {
     let unrelated = json!(90);
     let duplicate = json!(91);
     let active = host.peer.stream(beta.clone(), "pi:bob", Value::Null);
+    eprintln!(
+        "MCP stream -> {{\"name\":\"wake\",\"arguments\":{{\"session\":\"pi:bob\"}},\"cursor\":null}}"
+    );
+    eprintln!("MCP active <- {active}");
     assert_eq!(active["truncated"], false);
     assert_eq!(bob.call("ap.status", json!({}))["unread"], 1);
     host.peer
@@ -330,11 +338,13 @@ fn sep3415_stdio_discovery_binding_replay_and_cancellation() {
     }
     assert_eq!(received.len(), 2);
     let event = &received[&beta.to_string()];
+    eprintln!("MCP event <- {event}");
     assert_eq!(
         received[&duplicate.to_string()]["eventId"],
         event["eventId"]
     );
     let heartbeat = host.peer.event(&beta, "heartbeat");
+    eprintln!("MCP heartbeat <- {heartbeat}");
     assert!(heartbeat["cursor"].is_string());
     let reset = host.peer.call(
         "events/poll",
@@ -342,6 +352,7 @@ fn sep3415_stdio_discovery_binding_replay_and_cancellation() {
     );
     assert_eq!(reset["truncated"], true);
     assert_eq!(reset["events"], json!([]));
+    eprintln!("MCP foreign cursor poll <- {reset}");
     let replay = host.peer.call(
         "events/poll",
         json!({"name":"wake","arguments":{"session":"pi:bob"},"cursor":active["cursor"]}),
@@ -350,7 +361,9 @@ fn sep3415_stdio_discovery_binding_replay_and_cancellation() {
     assert_eq!(replay["events"].as_array().unwrap().len(), 1);
     assert_eq!(replay["hasMore"], false);
     host.peer.cancel(beta.clone());
-    host.peer.stream(beta.clone(), "pi:alice", Value::Null);
+    eprintln!("MCP cancel -> {{\"requestId\":{beta}}}");
+    let rebound = host.peer.stream(beta.clone(), "pi:alice", Value::Null);
+    eprintln!("MCP active (same ID, new session) <- {rebound}");
     post(
         &mut bob,
         "team",
