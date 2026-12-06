@@ -77,6 +77,23 @@ impl Paths {
         private_dir(&self.home)
     }
 
+    pub fn private_subdir(&self, relative: &str) -> Result<PathBuf> {
+        self.ensure_home()?;
+        let mut at = self.home.clone();
+        for segment in relative.split('/') {
+            if segment.is_empty()
+                || !segment
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            {
+                return Err(Fault::usage("Invalid state directory component."));
+            }
+            at.push(segment);
+            private_dir(&at)?;
+        }
+        Ok(at)
+    }
+
     fn runtime(&self) -> &Path {
         self.socket.parent().expect("socket has a parent")
     }
@@ -310,7 +327,7 @@ pub fn runtime_fault(error: io::Error) -> Fault {
     Fault::new(kind, format!("Local I/O failed ({:?}).", error.kind()))
 }
 
-pub fn inherited_server() -> Option<Result<()>> {
+pub fn inherited_server() -> Option<Result<u8>> {
     env::var_os(LOCK_FD).map(|raw| {
         let fd: RawFd = raw
             .to_str()
@@ -321,11 +338,11 @@ pub fn inherited_server() -> Option<Result<()>> {
     })
 }
 
-pub fn foreground_server() -> Result<()> {
+pub fn foreground_server() -> Result<u8> {
     serve(None)
 }
 
-fn serve(inherited: Option<RawFd>) -> Result<()> {
+fn serve(inherited: Option<RawFd>) -> Result<u8> {
     let paths = Paths::load()?;
     paths.ensure_home()?;
     private_dir(paths.runtime())?;

@@ -76,6 +76,7 @@ struct Who {
 #[serde(deny_unknown_fields)]
 struct Peek {
     limit: Option<i64>,
+    cursor: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -185,10 +186,21 @@ impl Hub {
             "ap.peek" => {
                 let who = caller(peer)?;
                 let request = wire::params::<Peek>(args)?;
-                let (page, _) = self.store.peek(who, limit(request.limit)?)?;
+                let after = request
+                    .cursor
+                    .as_deref()
+                    .map(|token| self.codec.page(who, token))
+                    .transpose()?
+                    .map(|(_, upper)| upper);
+                let (page, _) = self.store.peek_after(who, limit(request.limit)?, after)?;
                 let token = (!page.page.items.is_empty())
                     .then(|| self.codec.issue_page(who, page.lower, page.upper));
                 let mut output = serde_json::to_value(page)?;
+                output["unread"] = json!(self.store.unread(who)?);
+                output["next_cursor"] = token
+                    .as_ref()
+                    .filter(|_| output["truncated"] == true)
+                    .map_or(Value::Null, |token| json!(token));
                 output["token"] = json!(token);
                 Ok(output)
             }
@@ -234,6 +246,15 @@ impl Hub {
                     truncated: next < total,
                     next_cursor: (next < total).then_some(next as i64),
                 })?)
+            }
+            "ap.unread" => {
+                wire::params::<Empty>(args)?;
+                let unread = peer
+                    .principal
+                    .as_ref()
+                    .map(|who| self.store.unread(who))
+                    .transpose()?;
+                Ok(json!({"unread":unread}))
             }
             "ap.status" => {
                 wire::params::<Empty>(args)?;

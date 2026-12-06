@@ -21,6 +21,9 @@ pub enum Kind {
     GuardDenied,
     ResourceLocked,
     Unsupported,
+    Panic,
+    Interrupted,
+    Terminated,
 }
 
 #[derive(Debug)]

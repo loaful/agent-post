@@ -28,7 +28,7 @@ const TICK: Duration = Duration::from_millis(20);
 const OUTPUT_FRAMES: usize = 96;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(3);
 
-pub fn serve(listener: UnixListener, paths: &Paths) -> Result<()> {
+pub fn serve(listener: UnixListener, paths: &Paths) -> Result<u8> {
     listener.set_nonblocking(true).map_err(runtime_fault)?;
     let mut hub = Hub::open(paths)?;
     tokio::runtime::Builder::new_current_thread()
@@ -172,7 +172,7 @@ impl Hub {
         })
     }
 
-    async fn run(&mut self, listener: tokio::net::UnixListener) -> Result<()> {
+    async fn run(&mut self, listener: tokio::net::UnixListener) -> Result<u8> {
         let (send, mut input) = mpsc::channel(192);
         let mut sockets = JoinSet::new();
         let mut next = 0;
@@ -181,10 +181,10 @@ impl Hub {
         let mut stop = signal(SignalKind::terminate()).map_err(runtime_fault)?;
         let mut interrupt = signal(SignalKind::interrupt()).map_err(runtime_fault)?;
         let mut idle = None;
-        loop {
+        let code = loop {
             tokio::select! {
-                _ = stop.recv() => break,
-                _ = interrupt.recv() => break,
+                _ = stop.recv() => break 143,
+                _ = interrupt.recv() => break 130,
                 accepted = listener.accept() => {
                     let (socket,_) = accepted.map_err(runtime_fault)?;
                     if !socket.peer_cred().is_ok_and(|cred|cred.uid() == euid()) { continue; }
@@ -199,9 +199,9 @@ impl Hub {
                     match incoming {
                         Some(Input::Frame(id,line)) => self.frame(id,&line)?,
                         Some(Input::Disconnected(id)) => self.disconnect(id)?,
-                        None => break,
+                        None => break 0,
                     }
-                    if self.stopped { break; }
+                    if self.stopped { break 0; }
                     self.flush()?;
                 }
                 _ = sockets.join_next(), if !sockets.is_empty() => {}
@@ -209,17 +209,17 @@ impl Hub {
                     self.timers()?;
                     self.flush()?;
                     if self.channels.is_empty() && self.store.next_notice()?.is_none() && self.presence.polls.is_empty() {
-                        if idle.get_or_insert_with(Instant::now).elapsed()>=self.linger { break; }
+                        if idle.get_or_insert_with(Instant::now).elapsed()>=self.linger { break 0; }
                     } else { idle = None; }
                 }
             }
-        }
+        };
         drop(listener);
         self.store.boot(kernel::now())?;
         self.channels.clear();
         let drain = async { while sockets.join_next().await.is_some() {} };
         let _ = tokio::time::timeout(WRITE_TIMEOUT, drain).await;
-        Ok(())
+        Ok(code)
     }
 
     fn timers(&mut self) -> Result<()> {
