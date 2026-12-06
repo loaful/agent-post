@@ -1,0 +1,570 @@
+use serde_json::{Value, json};
+use std::{
+    io::{self, BufRead, BufReader, Read, Write},
+    os::fd::AsRawFd,
+    os::unix::net::UnixStream,
+    path::PathBuf,
+    process::{Child, ChildStdout, Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+use uuid::Uuid;
+
+const BINARY: &str = env!("CARGO_BIN_EXE_ap");
+const SUB: &str = "io.modelcontextprotocol/subscriptionId";
+const THRESHOLD: Duration = Duration::from_secs(3);
+
+struct Service {
+    child: Option<Child>,
+    tmp: tempfile::TempDir,
+}
+
+impl Service {
+    fn new() -> Self {
+        let mut service = Self {
+            child: None,
+            tmp: tempfile::Builder::new()
+                .prefix("ap-s2-")
+                .tempdir_in("/tmp")
+                .unwrap(),
+        };
+        service.start();
+        service
+    }
+
+    fn command(&self, name: &str) -> Command {
+        let mut command = Command::new(BINARY);
+        command
+            .env_clear()
+            .env("AGENT_POST_HOME", self.tmp.path().join("db"))
+            .env("AGENT_POST_RUNTIME_DIR", self.tmp.path().join("rt"))
+            .env("AGENT_POST_GRACE_MS", "350")
+            .env("AGENT_POST_IDLE_MS", "800")
+            .arg(name);
+        command
+    }
+
+    fn socket(&self) -> PathBuf {
+        self.tmp.path().join("rt/post.sock")
+    }
+
+    fn start(&mut self) {
+        let child = self
+            .command("daemon")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        self.child = Some(child);
+        let deadline = Instant::now() + THRESHOLD;
+        loop {
+            if UnixStream::connect(self.socket()).is_ok() {
+                break;
+            }
+            assert!(
+                self.child.as_mut().unwrap().try_wait().unwrap().is_none(),
+                "daemon quit while starting"
+            );
+            assert!(Instant::now() < deadline, "daemon never listened");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn cli(&self, name: &str) -> Peer<UnixStream> {
+        self.peer("cli", Some(name))
+    }
+
+    fn peer(&self, role: &str, who: Option<&str>) -> Peer<UnixStream> {
+        let socket = UnixStream::connect(self.socket()).unwrap();
+        socket.set_read_timeout(Some(THRESHOLD)).unwrap();
+        socket.set_write_timeout(Some(THRESHOLD)).unwrap();
+        let mut peer = Peer {
+            reader: BufReader::new(socket.try_clone().unwrap()),
+            writer: Box::new(socket),
+            next: 1,
+        };
+        let mut params = json!({"role":role,"generation":1,"client":"conformance"});
+        if let Some(who) = who {
+            params["session"] = json!(who);
+        }
+        assert_eq!(peer.call("hello", params)["role"], role);
+        peer
+    }
+
+    fn relay(&self) -> Relay {
+        let mut child = self
+            .command("mcp")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let input = child.stdin.take().unwrap();
+        let output = child.stdout.take().unwrap();
+        Relay {
+            child,
+            peer: Peer {
+                reader: BufReader::new(BoundedPipe(output)),
+                writer: Box::new(input),
+                next: 1,
+            },
+        }
+    }
+
+    fn crash(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+    }
+}
+
+impl Drop for Service {
+    fn drop(&mut self) {
+        self.crash();
+    }
+}
+
+struct Relay {
+    child: Child,
+    peer: Peer<BoundedPipe>,
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+struct Peer<R> {
+    reader: BufReader<R>,
+    writer: Box<dyn Write>,
+    next: i64,
+}
+
+impl<R: std::io::Read> Peer<R> {
+    fn send(&mut self, frame: Value) {
+        serde_json::to_writer(&mut self.writer, &frame).unwrap();
+        self.writer.write_all(b"\n").unwrap();
+        self.writer.flush().unwrap();
+    }
+
+    fn request(&mut self, id: Value, method: &str, params: Value) {
+        self.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}));
+    }
+
+    fn next(&mut self) -> Value {
+        let mut line = String::new();
+        assert!(
+            self.reader.read_line(&mut line).unwrap() > 0,
+            "peer closed before its JSON-RPC frame"
+        );
+        let frame: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(frame["jsonrpc"], "2.0");
+        frame
+    }
+
+    fn response(&mut self, method: &str, params: Value) -> Value {
+        let id = self.next;
+        self.next += 1;
+        self.request(json!(id), method, params);
+        loop {
+            let message = self.next();
+            if message["id"] == id {
+                return message;
+            }
+        }
+    }
+
+    fn call(&mut self, method: &str, params: Value) -> Value {
+        let response = self.response(method, params);
+        assert!(
+            response.get("error").is_none(),
+            "{method} failed: {response}"
+        );
+        response["result"].clone()
+    }
+
+    fn stream(&mut self, id: Value, who: &str, cursor: Value) -> Value {
+        self.request(
+            id.clone(),
+            "events/stream",
+            json!({"name":"wake","arguments":{"session":who},"cursor":cursor,"heartbeatMs":100}),
+        );
+        self.event(&id, "active")
+    }
+
+    fn event(&mut self, id: &Value, name: &str) -> Value {
+        let expected = format!("notifications/events/{name}");
+        for _ in 0..30 {
+            let frame = self.next();
+            assert!(frame.get("error").is_none(), "{frame}");
+            if frame["method"] == expected && frame["params"]["_meta"][SUB] == *id {
+                return frame["params"].clone();
+            }
+        }
+        panic!("missing {expected} for {id}")
+    }
+
+    fn cancel(&mut self, id: Value) {
+        self.send(
+            json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":id}}),
+        );
+    }
+}
+
+fn join<R: std::io::Read>(peer: &mut Peer<R>, room: &str) -> String {
+    peer.call("ap.join", json!({"room":room}))["address"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+fn post<R: std::io::Read>(peer: &mut Peer<R>, room: &str, recipient: &str, body: &str) -> Value {
+    peer.call(
+        "ap.post",
+        json!({"id":Uuid::new_v4(),"target":room,"mentions":[recipient],"body":body}),
+    )
+}
+
+#[test]
+fn sep3415_stdio_discovery_binding_replay_and_cancellation() {
+    let service = Service::new();
+    let mut alice = service.cli("pi:alice");
+    let mut bob = service.cli("pi:bob");
+    let mut another = service.cli("pi:another");
+    let mut host = service.relay();
+    let alice_address = join(&mut alice, "team");
+    let bob_address = join(&mut bob, "team");
+    join(&mut another, "team");
+    let discovery = host.peer.call("server/discover", json!({}));
+    assert_eq!(discovery["resultType"], "complete");
+    assert_eq!(discovery["supportedVersions"], json!(["2026-07-28"]));
+    assert_eq!(
+        discovery["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+        "agent-post"
+    );
+    let unsupported = host.peer.response(
+        "events/list",
+        json!({"_meta":{"io.modelcontextprotocol/protocolVersion":"2025-11-25"}}),
+    );
+    assert_eq!(unsupported["error"]["code"], -32022);
+    assert_eq!(
+        unsupported["error"]["data"]["supported"],
+        json!(["2026-07-28"])
+    );
+    assert_eq!(
+        discovery["capabilities"]["extensions"]["io.modelcontextprotocol/events"],
+        json!({})
+    );
+    assert!(discovery["capabilities"].get("tools").is_none());
+    assert_eq!(
+        host.peer.response("initialize", json!({}))["error"]["code"],
+        -32601
+    );
+    let descriptor = host.peer.call("events/list", json!({}));
+    assert_eq!(descriptor["resultType"], "complete");
+    assert_eq!(descriptor["events"].as_array().unwrap().len(), 1);
+    assert_eq!(descriptor["events"][0]["name"], "wake");
+    assert_eq!(
+        descriptor["events"][0]["payloadSchema"]["properties"]["hint"]["const"],
+        "run: ap read"
+    );
+    assert_eq!(
+        host.peer.response("events/subscribe", json!({}))["error"]["code"],
+        -32026
+    );
+    assert_eq!(
+        host.peer.response("events/stream", json!({"name":"wake"}))["error"]["code"],
+        -32602
+    );
+    assert_eq!(
+        host.peer.response("events/poll", json!({"name":"fact"}))["error"]["code"],
+        -32024
+    );
+    assert_eq!(
+        host.peer.response("ap.peek", json!({}))["error"]["code"],
+        -32003
+    );
+    let baseline = post(
+        &mut alice,
+        "team",
+        &bob_address,
+        "pending before cold start",
+    );
+    let beta = json!("wake-bob");
+    let unrelated = json!(90);
+    let duplicate = json!(91);
+    let active = host.peer.stream(beta.clone(), "pi:bob", Value::Null);
+    assert_eq!(active["truncated"], false);
+    assert_eq!(bob.call("ap.status", json!({}))["unread"], 1);
+    host.peer
+        .stream(unrelated.clone(), "pi:another", Value::Null);
+    host.peer.stream(duplicate.clone(), "pi:bob", Value::Null);
+    let sent = post(
+        &mut alice,
+        "team",
+        &bob_address,
+        "body sentinel never on wake",
+    );
+    let mut received = std::collections::HashMap::new();
+    for _ in 0..30 {
+        let frame = host.peer.next();
+        if frame["method"] != "notifications/events/event" {
+            continue;
+        }
+        let params = &frame["params"];
+        let id = params["_meta"][SUB].clone();
+        assert!(
+            id == beta || id == duplicate,
+            "wake crossed session boundary: {params}"
+        );
+        assert_eq!(params["name"], "wake");
+        assert_eq!(params["data"], json!({"hint":"run: ap read"}));
+        assert!(params["timestamp"].as_str().unwrap().ends_with('Z'));
+        assert!(!params.to_string().contains("body sentinel"));
+        received.insert(id.to_string(), params.clone());
+        if received.len() == 2 {
+            break;
+        }
+    }
+    assert_eq!(received.len(), 2);
+    let event = &received[&beta.to_string()];
+    assert_eq!(
+        received[&duplicate.to_string()]["eventId"],
+        event["eventId"]
+    );
+    let heartbeat = host.peer.event(&beta, "heartbeat");
+    assert!(heartbeat["cursor"].is_string());
+    let reset = host.peer.call(
+        "events/poll",
+        json!({"name":"wake","arguments":{"session":"pi:another"},"cursor":active["cursor"]}),
+    );
+    assert_eq!(reset["truncated"], true);
+    assert_eq!(reset["events"], json!([]));
+    let replay = host.peer.call(
+        "events/poll",
+        json!({"name":"wake","arguments":{"session":"pi:bob"},"cursor":active["cursor"]}),
+    );
+    assert_eq!(replay["events"][0]["eventId"], event["eventId"]);
+    assert_eq!(replay["events"].as_array().unwrap().len(), 1);
+    assert_eq!(replay["hasMore"], false);
+    host.peer.cancel(beta.clone());
+    host.peer.stream(beta.clone(), "pi:alice", Value::Null);
+    post(
+        &mut bob,
+        "team",
+        &alice_address,
+        "same request id, new principal",
+    );
+    let next = host.peer.event(&beta, "event");
+    assert_ne!(next["eventId"], event["eventId"]);
+    assert_eq!(next["data"], json!({"hint":"run: ap read"}));
+    let page = bob.call("ap.peek", json!({"limit":1}));
+    assert_eq!(page["items"][0]["id"], baseline["id"]);
+    assert_eq!(page["total"], 2);
+    assert_eq!(
+        another.response("ap.accept", json!({"token":page["token"]}))["error"]["code"],
+        -32003
+    );
+    assert_eq!(
+        bob.call("ap.accept", json!({"token":page["token"]}))["changed"],
+        true
+    );
+    assert_eq!(
+        bob.call("ap.accept", json!({"token":page["token"]}))["changed"],
+        false
+    );
+    assert_eq!(bob.call("ap.peek", json!({}))["items"][0]["id"], sent["id"]);
+    eprintln!(
+        "stdio SEP-3415: discover → wake-only list → reject unscoped/fact/webhook → two bound occurrences → scoped replay/foreign reset → cancel and reuse → isolated accept"
+    );
+}
+
+#[test]
+fn operator_snapshot_replay_and_restart_preserve_scopes() {
+    let mut service = Service::new();
+    let mut alice = service.cli("pi:alice");
+    let mut bob = service.cli("pi:bob");
+    let mut op = service.peer("operator", None);
+    let mut host = service.peer("agent-mcp", None);
+    join(&mut alice, "team");
+    let bob_address = join(&mut bob, "team");
+    let snapshot = op.call("ap.snapshot", json!({}));
+    assert_eq!(snapshot["rooms"][0]["id"], "team");
+    assert_eq!(
+        op.call("events/list", json!({}))["events"][0]["name"],
+        "fact"
+    );
+    assert_eq!(
+        op.response("ap.leave", json!({"room":"team"}))["error"]["code"],
+        -32003
+    );
+    assert_eq!(
+        alice.response("ap.snapshot", json!({}))["error"]["code"],
+        -32003
+    );
+    let id = json!("bob");
+    let active = host.stream(id.clone(), "pi:bob", Value::Null);
+    post(
+        &mut alice,
+        "team",
+        &bob_address,
+        "body omitted from operator events",
+    );
+    let wake = host.event(&id, "event");
+    let page = bob.call("ap.peek", json!({"limit":1}));
+    let token = page["token"].clone();
+    assert!(token.is_string());
+    let facts = op.call(
+        "events/poll",
+        json!({"name":"fact","cursor":snapshot["cursor"],"maxEvents":1}),
+    );
+    assert_eq!(facts["hasMore"], true);
+    assert_eq!(facts["events"].as_array().unwrap().len(), 1);
+    let more = op.call(
+        "events/poll",
+        json!({"name":"fact","cursor":facts["cursor"]}),
+    );
+    assert!(
+        more["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["data"]["kind"] == "post")
+    );
+    assert!(!more.to_string().contains("body omitted"));
+    service.crash();
+    drop(host);
+    service.start();
+    let mut restarted = service.peer("agent-mcp", None);
+    let replay = restarted.call(
+        "events/poll",
+        json!({"name":"wake","arguments":{"session":"pi:bob"},"cursor":active["cursor"]}),
+    );
+    assert_eq!(replay["truncated"], false);
+    assert_eq!(replay["events"][0]["eventId"], wake["eventId"]);
+    let aged = restarted.call("events/poll",json!({"name":"wake","arguments":{"session":"pi:bob"},"cursor":active["cursor"],"maxAgeMs":0}));
+    assert_eq!(aged["truncated"], true);
+    assert_eq!(aged["events"], json!([]));
+    let mut bob = service.cli("pi:bob");
+    let mut tampered = token.as_str().unwrap().to_owned();
+    tampered.replace_range(..1, if tampered.starts_with('A') { "B" } else { "A" });
+    assert_eq!(
+        bob.response("ap.accept", json!({"token":tampered}))["error"]["code"],
+        -32003
+    );
+    assert_eq!(bob.call("ap.peek", json!({}))["total"], 1);
+    assert_eq!(
+        bob.call("ap.accept", json!({"token":token}))["changed"],
+        true
+    );
+    assert_eq!(
+        bob.call("ap.accept", json!({"token":token}))["changed"],
+        false
+    );
+    eprintln!(
+        "native operator and restart: snapshot watermark → ref-only paginated fact → real crash/restart → stable wake ID → maxAge truncation"
+    );
+}
+
+#[test]
+fn presence_is_host_only_and_boot_departure_is_reported_once() {
+    let mut service = Service::new();
+    let mut alice = service.cli("pi:alice");
+    let mut bob = service.cli("pi:bob");
+    join(&mut alice, "team");
+    let bob_address = join(&mut bob, "team");
+    bob.stream(json!(61), "pi:bob", Value::Null);
+    let first = post(&mut alice, "team", &bob_address, "pending while CLI waits");
+    assert_eq!(first["targets"][0]["reachability"]["state"], "unknown");
+    let mut host = service.peer("agent-mcp", None);
+    host.stream(json!(62), "pi:bob", Value::Null);
+    let second = post(
+        &mut alice,
+        "team",
+        &bob_address,
+        "pending while host attached",
+    );
+    assert_eq!(second["targets"][0]["reachability"]["state"], "connected");
+    drop(host);
+    let mut host = service.peer("agent-mcp", None);
+    host.stream(json!(63), "pi:bob", Value::Null);
+    assert_eq!(alice.call("ap.status", json!({}))["unread"], 0);
+    service.crash();
+    drop(host);
+    service.start();
+    let mut alice = service.cli("pi:alice");
+    let deadline = Instant::now() + THRESHOLD;
+    while alice.call("ap.status", json!({}))["unread"] == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "boot did not emit a departure notice"
+        );
+        thread::sleep(Duration::from_millis(15));
+    }
+    let page = alice.call("ap.peek", json!({}));
+    assert_eq!(page["total"], 1);
+    assert_eq!(page["items"][0]["author"], "system");
+    assert!(
+        page["items"][0]["body"]
+            .as_str()
+            .unwrap()
+            .contains("disconnected")
+    );
+    thread::sleep(Duration::from_millis(400));
+    assert_eq!(alice.call("ap.status", json!({}))["unread"], 1);
+    eprintln!(
+        "presence: CLI wake unknown → host wake connected → reattach during grace → boot reconcile → one notice"
+    );
+}
+
+#[test]
+fn mcp_spawns_one_daemon_and_refuses_a_different_store_on_the_socket() {
+    let mut service = Service::new();
+    service.crash();
+    let mut first = service.relay();
+    let mut other = service.relay();
+    assert_eq!(
+        first.peer.call("server/discover", json!({}))["supportedVersions"],
+        json!(["2026-07-28"])
+    );
+    assert_eq!(
+        other.peer.call("events/list", json!({}))["events"][0]["name"],
+        "wake"
+    );
+    let result = service
+        .command("mcp")
+        .env("AGENT_POST_HOME", service.tmp.path().join("different"))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(result.stdout.is_empty());
+    assert!(!service.tmp.path().join("different").exists());
+    let mut cli = service.cli("pi:a");
+    cli.call("ap.stop", json!({}));
+    let deadline = Instant::now() + THRESHOLD;
+    while service.socket().exists() {
+        assert!(Instant::now() < deadline, "daemon did not stop");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+struct BoundedPipe(ChildStdout);
+
+impl Read for BoundedPipe {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let mut fd = libc::pollfd {
+            fd: self.0.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // The descriptor and pollfd remain live for this read.
+        match unsafe { libc::poll(&mut fd, 1, THRESHOLD.as_millis() as i32) } {
+            ..=-1 => Err(io::Error::last_os_error()),
+            0 => Err(io::ErrorKind::TimedOut.into()),
+            _ => self.0.read(buffer),
+        }
+    }
+}

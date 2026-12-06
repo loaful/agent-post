@@ -189,7 +189,7 @@ impl Store {
         )?;
         let rooms = json_rows(
             &tx,
-            "SELECT json_object('room',id,'kind',kind) FROM room ORDER BY id",
+            "SELECT json_object('id',id,'kind',kind) FROM room ORDER BY id",
         )?;
         let watches = json_rows(
             &tx,

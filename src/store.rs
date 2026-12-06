@@ -244,10 +244,20 @@ impl Store {
                 "This attention page belongs to another session or store.",
             ));
         }
+        self.accept_authenticated_page(principal, issued.lower, issued.upper, now)
+    }
+
+    pub(crate) fn accept_authenticated_page(
+        &mut self,
+        principal: &Principal,
+        lower: Position,
+        upper: Position,
+        now: Millis,
+    ) -> Result<Value> {
         self.write(now, false, |write| {
             let id = principal.as_str();
             let current = cursor(&write.tx, id)?;
-            let next = kernel::accept_position(current, issued.lower, issued.upper)?;
+            let next = kernel::accept_position(current, lower, upper)?;
             if next != current {
                 write.tx.execute("INSERT INTO cursor VALUES (?1,?2,?3) ON CONFLICT(session) DO UPDATE SET rev=excluded.rev, ordinal=excluded.ordinal", params![id, next.rev, next.ordinal])?;
                 write.change("accept", None, &address_of(&write.tx, id)?)?;

@@ -108,6 +108,20 @@ pub fn room(value: &str) -> Result<&str> {
     Ok(value)
 }
 
+pub fn room_ref(value: &str) -> Result<&str> {
+    if let Some(pair) = value.strip_prefix("dm:") {
+        if let Some((a, b)) = pair.split_once(':')
+            && a < b
+            && address(a).is_ok_and(|id| id == a)
+            && address(b).is_ok_and(|id| id == b)
+        {
+            return Ok(value);
+        }
+        return Err(Fault::usage("Use a DM room reference returned by ap post."));
+    }
+    room(value)
+}
+
 pub fn address(value: &str) -> Result<&str> {
     let value = value.strip_prefix('@').unwrap_or(value);
     let valid = value.split_once('-').is_some_and(|(harness, suffix)| {

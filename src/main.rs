@@ -1,8 +1,28 @@
-//! agent-post. Only the state machine prototype exists so far; it lives in
-//! docs/state-machine/ while it is being reviewed, and is compiled from here
-//! so `cargo check` keeps it honest.
+use agent_post::{
+    kernel::{Fault, Result},
+    runtime,
+};
+use std::process::ExitCode;
 
-#[path = "../docs/state-machine/state.rs"]
-mod state;
+fn dispatch() -> Result<()> {
+    let mut args = std::env::args().skip(1);
+    let command = args.next();
+    if args.next().is_some() {
+        return Err(Fault::usage("Unexpected arguments."));
+    }
+    match command.as_deref() {
+        Some("daemon") => runtime::inherited_server().unwrap_or_else(runtime::foreground_server),
+        Some("mcp") => runtime::mcp_relay(),
+        _ => Err(Fault::usage("Use ap daemon or ap mcp.")),
+    }
+}
 
-fn main() {}
+fn main() -> ExitCode {
+    match dispatch() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::FAILURE
+        }
+    }
+}

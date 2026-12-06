@@ -198,3 +198,57 @@ fn notice_follows_grace_and_watch_without_inferring_from_replies() {
         assert!(after.mentions.contains(&a_address));
     }
 }
+
+#[test]
+fn notice_recipients_match_the_attention_model_after_fetch_and_leave() {
+    use agent_post::kernel::{Position, in_attention};
+
+    for mask in 0..8 {
+        let fetched = mask & 1 != 0;
+        let watching = mask & 2 != 0;
+        let watcher_stays = mask & 4 != 0;
+        let (author, bob, watcher) = (principal("author"), principal("bob"), principal("watcher"));
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        let author_address = join(&mut store, &author, "red");
+        let bob_address = join(&mut store, &bob, "red");
+        let watcher_address = join(&mut store, &watcher, "red");
+        let joined = store.head().unwrap();
+        let request = store
+            .post(&author, input("red", &[&bob_address]), 12, false)
+            .unwrap();
+        let position = Position {
+            rev: request["rev"].as_i64().unwrap(),
+            ordinal: request["ordinal"].as_i64().unwrap(),
+        };
+        let (page, proof) = store.peek(&bob, 1).unwrap();
+        if fetched {
+            store.accept(&bob, &proof, 13).unwrap();
+        }
+        let cursor = if fetched { page.upper } else { page.lower };
+        if watching {
+            store
+                .watch(&watcher, &bob_address, false, 14, false)
+                .unwrap();
+        }
+        if !watcher_stays {
+            store.leave(&watcher, "red", 15, false).unwrap();
+        }
+        store.leave(&bob, "red", 16, false).unwrap();
+        let notice = store
+            .history(Some(&author), "red", 0, 10)
+            .unwrap()
+            .items
+            .pop()
+            .unwrap();
+        assert_eq!(notice.author, "system");
+        assert_eq!(
+            notice.mentions.contains(&author_address),
+            in_attention(joined.rev, cursor, position)
+        );
+        assert_eq!(
+            notice.mentions.contains(&watcher_address),
+            watching && watcher_stays
+        );
+        assert!(!notice.mentions.contains(&bob_address));
+    }
+}
