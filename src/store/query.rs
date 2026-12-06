@@ -189,17 +189,13 @@ impl Store {
         )?;
         let rooms = json_rows(
             &tx,
-            "SELECT json_object('room',id,'kind',kind) FROM room ORDER BY id",
+            "SELECT json_object('id',id,'kind',kind) FROM room ORDER BY id",
         )?;
         let watches = json_rows(
             &tx,
             "SELECT json_object('watcher',a.address,'target',b.address) FROM watch w JOIN session a ON a.id=w.watcher JOIN session b ON b.id=w.target ORDER BY a.address,b.address",
         )?;
-        let post_refs = json_rows(
-            &tx,
-            "SELECT json_object('id',id,'room',room,'seq',seq,'rev',rev,'ordinal',ordinal) FROM post ORDER BY rev,ordinal",
-        )?;
-        let snapshot = json!({"watermark":self.head()?,"sessions":self.who(None,None,0,-1)?.items,"rooms":rooms,"members":members,"watches":watches,"posts":post_refs});
+        let snapshot = json!({"watermark":self.head()?,"sessions":self.who(None,None,0,-1)?.items,"rooms":rooms,"members":members,"watches":watches});
         tx.commit()?;
         Ok(snapshot)
     }
