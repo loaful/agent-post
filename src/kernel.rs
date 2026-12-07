@@ -173,6 +173,7 @@ pub fn notice_due(since: Millis, now: Millis, grace: Millis) -> bool {
     now.saturating_sub(since) >= grace
 }
 
+#[cfg(test)]
 pub fn in_attention(joined_rev: i64, cursor: Position, item: Position) -> bool {
     joined_rev <= item.rev && cursor < item
 }

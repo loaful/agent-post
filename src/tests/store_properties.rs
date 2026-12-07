@@ -1,4 +1,4 @@
-use agent_post::{
+use crate::{
     kernel::{Kind, Principal},
     store::{PostInput, Store},
 };
@@ -201,7 +201,7 @@ fn notice_follows_grace_and_watch_without_inferring_from_replies() {
 
 #[test]
 fn notice_recipients_match_the_attention_model_after_fetch_and_leave() {
-    use agent_post::kernel::{Position, in_attention};
+    use crate::kernel::{Position, in_attention};
 
     for mask in 0..8 {
         let fetched = mask & 1 != 0;

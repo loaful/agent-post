@@ -1,6 +1,6 @@
 //! Bounded exploration of issued attention and membership transitions.
 
-use agent_post::kernel::{Position, accept_position, in_attention};
+use crate::kernel::{Position, accept_position, in_attention};
 use std::collections::{HashSet, VecDeque};
 
 const SESSIONS: usize = 3;

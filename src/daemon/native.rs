@@ -192,7 +192,7 @@ impl Hub {
                     .map(|token| self.codec.page(who, token))
                     .transpose()?
                     .map(|(_, upper)| upper);
-                let (page, _) = self.store.peek_after(who, limit(request.limit)?, after)?;
+                let page = self.store.peek_after(who, limit(request.limit)?, after)?;
                 let token = (!page.page.items.is_empty())
                     .then(|| self.codec.issue_page(who, page.lower, page.upper));
                 let mut output = serde_json::to_value(page)?;

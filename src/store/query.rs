@@ -7,6 +7,7 @@ const POST_FIELDS: &str =
     "p.id,p.room,p.seq,p.rev,p.ordinal,coalesce(s.address,'system'),p.body,p.reply_to,p.at";
 const AUTHOR: &str = "LEFT JOIN session s ON s.id=p.author";
 
+#[cfg(test)]
 #[derive(Debug)]
 pub struct IssuedPage {
     owner: Principal,
@@ -15,6 +16,7 @@ pub struct IssuedPage {
     pub(super) upper: Position,
 }
 
+#[cfg(test)]
 impl IssuedPage {
     pub(super) fn belongs_to(&self, principal: &Principal, store_id: &str) -> bool {
         &self.owner == principal && self.store_id == store_id
@@ -32,8 +34,16 @@ impl Store {
         )?)
     }
 
+    #[cfg(test)]
     pub fn peek(&self, principal: &Principal, limit: i64) -> Result<(Peek, IssuedPage)> {
-        self.peek_after(principal, limit, None)
+        let peek = self.peek_after(principal, limit, None)?;
+        let issued = IssuedPage {
+            owner: principal.clone(),
+            store_id: self.id()?,
+            lower: peek.lower,
+            upper: peek.upper,
+        };
+        Ok((peek, issued))
     }
 
     pub fn peek_after(
@@ -41,7 +51,7 @@ impl Store {
         principal: &Principal,
         limit: i64,
         after: Option<Position>,
-    ) -> Result<(Peek, IssuedPage)> {
+    ) -> Result<Peek> {
         let id = principal.as_str();
         let current = cursor(&self.db, id)?;
         let lower = after.map_or(current, |position| position.max(current));
@@ -61,15 +71,7 @@ impl Store {
             total,
             next_cursor: None,
         };
-        Ok((
-            Peek { lower, upper, page },
-            IssuedPage {
-                owner: principal.clone(),
-                store_id: self.id()?,
-                lower,
-                upper,
-            },
-        ))
+        Ok(Peek { lower, upper, page })
     }
 
     pub fn history(

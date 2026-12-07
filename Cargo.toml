@@ -2,6 +2,21 @@
 name = "agent-post"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.88"
+description = "Local rooms, posts, and session attention daemon and CLI (ap) for coding agents"
+license = "Apache-2.0"
+repository = "https://github.com/loaful/agent-post"
+readme = "README.md"
+keywords = ["agent", "cli", "ipc", "mcp", "messaging"]
+categories = ["command-line-utilities", "development-tools"]
+include = [
+    "src/**",
+    "tests/**",
+    "docs/cli/SKILL.md",
+    "Cargo.toml",
+    "README.md",
+    "LICENSE",
+]
 
 [[bin]]
 name = "ap"

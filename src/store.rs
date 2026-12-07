@@ -1,5 +1,6 @@
 mod query;
 
+#[cfg(test)]
 pub use query::IssuedPage;
 
 use crate::kernel::{self, Fault, Kind, Millis, Position, Principal, Reachability, Result};
@@ -233,6 +234,7 @@ impl Store {
         self.write(now, preview, |write| write.post(principal, input))
     }
 
+    #[cfg(test)]
     pub fn accept(
         &mut self,
         principal: &Principal,
