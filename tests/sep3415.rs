@@ -564,6 +564,80 @@ fn mcp_spawns_one_daemon_and_refuses_a_different_store_on_the_socket() {
     }
 }
 
+#[test]
+fn custom_namespace_mcp_wake_and_raw_rpc_preserve_builtin_and_custom_scopes() {
+    let service = Service::new();
+    let mut orch = service.cli("orch:run1");
+    let mut claude = service.cli("claude:c1");
+    let _codex = service.cli("codex:t1");
+    let _agy = service.cli("agy:a1");
+    let _pi = service.cli("pi:p1");
+
+    // Raw RPC hello rejects reserved and invalid namespaces.
+    for rejected in ["system:1", "dm:1", "Orch:1", "my-orch:1"] {
+        let socket = UnixStream::connect(service.socket()).unwrap();
+        socket.set_read_timeout(Some(THRESHOLD)).unwrap();
+        socket.set_write_timeout(Some(THRESHOLD)).unwrap();
+        let mut peer = Peer {
+            reader: BufReader::new(socket.try_clone().unwrap()),
+            writer: Box::new(socket),
+            next: 1,
+        };
+        let err = peer.response(
+            "hello",
+            json!({"role":"cli","generation":1,"client":"conformance","session":rejected}),
+        );
+        assert_eq!(err["error"]["code"], -32602, "{rejected}: {err}");
+    }
+
+    let orch_address = join(&mut orch, "team");
+    assert!(
+        orch_address.starts_with("orch-") && orch_address.len() == "orch-".len() + 4,
+        "unexpected address: {orch_address}"
+    );
+    let claude_address = join(&mut claude, "team");
+    assert!(claude_address.starts_with("claude-"));
+
+    let mut host = service.relay();
+    // ap mcp wake rejects reserved/invalid namespaces.
+    for rejected in ["system:1", "dm:1", "Orch:1", "my-orch:1"] {
+        let err = host.peer.response(
+            "events/stream",
+            json!({"name":"wake","arguments":{"session":rejected},"cursor":null}),
+        );
+        assert_eq!(err["error"]["code"], -32602, "{rejected}: {err}");
+    }
+
+    // ap mcp wake accepts both custom namespaces and built-in harness namespaces.
+    let agy_active = host.peer.stream(json!("wake-agy"), "agy:a1", Value::Null);
+    assert_eq!(agy_active["truncated"], false);
+
+    let orch_sub = json!("wake-orch");
+    let active = host.peer.stream(orch_sub.clone(), "orch:run1", Value::Null);
+    assert_eq!(active["truncated"], false);
+
+    let sent = post(
+        &mut claude,
+        "team",
+        &orch_address,
+        "custom namespace wake body sentinel",
+    );
+    assert_eq!(sent["targets"][0]["address"], orch_address);
+    assert_eq!(sent["targets"][0]["reachability"]["state"], "connected");
+
+    let event = host.peer.event(&orch_sub, "event");
+    assert_eq!(event["name"], "wake");
+    assert_eq!(event["data"], json!({"hint":"run: ap read"}));
+    assert!(!event.to_string().contains("wake body sentinel"));
+
+    let replay = host.peer.call(
+        "events/poll",
+        json!({"name":"wake","arguments":{"session":"orch:run1"},"cursor":active["cursor"]}),
+    );
+    assert_eq!(replay["events"].as_array().unwrap().len(), 1);
+    assert_eq!(replay["events"][0]["eventId"], event["eventId"]);
+}
+
 struct BoundedPipe(ChildStdout);
 
 impl Read for BoundedPipe {

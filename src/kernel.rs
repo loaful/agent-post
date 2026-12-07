@@ -73,12 +73,12 @@ pub struct Principal(String);
 
 impl Principal {
     pub fn parse(value: &str) -> Result<Self> {
-        let (harness, native) = value
+        let (ns, native) = value
             .split_once(':')
             .ok_or_else(|| Fault::usage("Use a scoped session such as pi:session-id."))?;
-        if !matches!(harness, "claude" | "codex" | "agy" | "pi") || !identifier(native, 180) {
+        if !namespace(ns) || !identifier(native, 180) {
             return Err(Fault::usage(
-                "Use a supported harness and a valid native session id.",
+                "Use a valid session namespace and native session id.",
             ));
         }
         Ok(Self(value.to_owned()))
@@ -91,6 +91,16 @@ impl Principal {
     pub fn harness(&self) -> &str {
         self.0.split_once(':').expect("validated principal").0
     }
+}
+
+fn namespace(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 32
+        && !matches!(value, "system" | "dm")
+        && value.as_bytes()[0].is_ascii_lowercase()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
 }
 
 fn identifier(value: &str, max: usize) -> bool {
@@ -127,8 +137,8 @@ pub fn room_ref(value: &str) -> Result<&str> {
 
 pub fn address(value: &str) -> Result<&str> {
     let value = value.strip_prefix('@').unwrap_or(value);
-    let valid = value.split_once('-').is_some_and(|(harness, suffix)| {
-        matches!(harness, "claude" | "codex" | "agy" | "pi")
+    let valid = value.split_once('-').is_some_and(|(ns, suffix)| {
+        namespace(ns)
             && suffix.len() == 4
             && suffix
                 .bytes()
@@ -186,4 +196,111 @@ pub fn accept_position(current: Position, lower: Position, upper: Position) -> R
         ));
     }
     Ok(current.max(upper))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn principal_accepts_valid_namespaces_and_rejects_reserved_or_malformed() {
+        let max_ns = format!("a{}", "0".repeat(31));
+        let max_native = "x".repeat(180);
+        for valid in [
+            "claude:c1",
+            "codex:c2",
+            "agy:a1",
+            "pi:p1",
+            "orch:run1",
+            "a:1",
+            "worker2:job_1-a.b",
+            "systems:s1",
+            "dm1:d1",
+            &format!("{max_ns}:{max_native}"),
+        ] {
+            let parsed = Principal::parse(valid).unwrap_or_else(|e| panic!("{valid}: {e}"));
+            assert_eq!(parsed.as_str(), valid);
+            assert_eq!(parsed.harness(), valid.split_once(':').unwrap().0);
+        }
+
+        let too_long_ns = format!("a{}:run1", "0".repeat(32));
+        let too_long_native = format!("orch:{}", "x".repeat(181));
+        for invalid in [
+            "",
+            "orch",
+            ":run1",
+            "orch:",
+            "system:1",
+            "dm:1",
+            "Orch:run1",
+            "orCh:run1",
+            "0orch:run1",
+            "my-orch:run1",
+            "my_orch:run1",
+            "my.orch:run1",
+            "orch:a:b",
+            "orch:../bad",
+            "orch:a/b",
+            "orch:a b",
+            &too_long_ns,
+            &too_long_native,
+        ] {
+            let err = Principal::parse(invalid).expect_err(invalid);
+            assert_eq!(err.kind, Kind::Usage, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn address_and_dm_room_ref_follow_namespace_grammar() {
+        let max_ns = format!("a{}", "z".repeat(31));
+        let max_addr = format!("{max_ns}-09az");
+        for (raw, expected) in [
+            ("@pi-a12b", "pi-a12b"),
+            ("pi-a12b", "pi-a12b"),
+            ("@orch-09az", "orch-09az"),
+            ("orch-09az", "orch-09az"),
+            ("@a-0000", "a-0000"),
+            ("@systems-abcd", "systems-abcd"),
+            ("@dm1-9999", "dm1-9999"),
+            (&format!("@{max_addr}"), max_addr.as_str()),
+        ] {
+            assert_eq!(address(raw).unwrap(), expected);
+        }
+
+        let too_long_addr = format!("@a{}-09az", "z".repeat(32));
+        for invalid in [
+            "@system-a12b",
+            "system-a12b",
+            "@dm-a12b",
+            "dm-a12b",
+            "@Orch-a12b",
+            "@0orch-a12b",
+            "@my-orch-a12b",
+            "@my_orch-a12b",
+            "@-a12b",
+            "@@orch-a12b",
+            "@orch-A12b",
+            "@orch-a12",
+            "@orch-a12bc",
+            "@orch-a12_",
+            &too_long_addr,
+        ] {
+            let err = address(invalid).expect_err(invalid);
+            assert_eq!(err.kind, Kind::Usage, "{invalid}");
+        }
+
+        assert_eq!(
+            room_ref("dm:orch-a12b:pi-0001").unwrap(),
+            "dm:orch-a12b:pi-0001"
+        );
+        for invalid_dm in [
+            "dm:pi-0001:orch-a12b",
+            "dm:dm-a12b:pi-0001",
+            "dm:pi-0001:system-a12b",
+            "dm:@orch-a12b:pi-0001",
+            "dm:my-orch-a12b:pi-0001",
+        ] {
+            assert_eq!(room_ref(invalid_dm).unwrap_err().kind, Kind::Usage);
+        }
+    }
 }

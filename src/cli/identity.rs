@@ -8,6 +8,12 @@ const SESSION_ENV: &[(&str, &str)] = &[
     ("pi", "PI_SESSION_ID"),
     ("agy", "ANTIGRAVITY_CONVERSATION_ID"),
 ];
+const GENERIC_SESSION_ENV: &str = "AGENT_POST_SESSION";
+
+enum Source {
+    Harness(&'static str, OsString),
+    Generic(OsString),
+}
 
 fn denied(message: &str) -> Fault {
     Fault::new(Kind::PermissionDenied, message)
@@ -18,19 +24,37 @@ pub(super) fn resolve() -> Result<Option<Principal>> {
 }
 
 fn from_env(get: impl Fn(&str) -> Option<OsString>) -> Result<Option<Principal>> {
-    let mut candidates = SESSION_ENV.iter().filter_map(|(harness, var)| {
-        get(var)
-            .filter(|value| !value.is_empty())
-            .map(|value| (*harness, value))
-    });
-    let Some((harness, native)) = candidates.next() else {
+    let mut candidates = SESSION_ENV
+        .iter()
+        .filter_map(|(harness, var)| {
+            get(var)
+                .filter(|value| !value.is_empty())
+                .map(|value| Source::Harness(harness, value))
+        })
+        .chain(
+            get(GENERIC_SESSION_ENV)
+                .filter(|value| !value.is_empty())
+                .map(Source::Generic),
+        );
+    let Some(source) = candidates.next() else {
         return Ok(None);
     };
     if candidates.next().is_some() {
         return Err(denied(
-            "Several harness session variables are set. Keep only the active harness identity.",
+            "Multiple session identity variables are set. Keep only one active session variable.",
         ));
     }
+    match source {
+        Source::Harness(harness, native) => resolve_harness(harness, native, &get),
+        Source::Generic(raw) => resolve_generic(raw),
+    }
+}
+
+fn resolve_harness(
+    harness: &str,
+    native: OsString,
+    get: &impl Fn(&str) -> Option<OsString>,
+) -> Result<Option<Principal>> {
     let mut native = native
         .into_string()
         .map_err(|_| denied("The harness session id must use UTF-8."))?;
@@ -58,6 +82,26 @@ fn from_env(get: impl Fn(&str) -> Option<OsString>) -> Result<Option<Principal>>
     Principal::parse(&format!("{harness}:{native}"))
         .map(Some)
         .map_err(|_| denied("The active harness supplied an invalid session id."))
+}
+
+fn resolve_generic(raw: OsString) -> Result<Option<Principal>> {
+    let raw = raw
+        .into_string()
+        .map_err(|_| denied("AGENT_POST_SESSION must use UTF-8."))?;
+    let principal = Principal::parse(&raw).map_err(|_| {
+        denied(
+            "AGENT_POST_SESSION must use <namespace>:<native-id> with a valid non-reserved namespace.",
+        )
+    })?;
+    if SESSION_ENV
+        .iter()
+        .any(|(harness, _)| *harness == principal.harness())
+    {
+        return Err(denied(
+            "AGENT_POST_SESSION cannot use a built-in harness namespace; set that harness's native session variable instead.",
+        ));
+    }
+    Ok(Some(principal))
 }
 
 #[cfg(test)]
@@ -108,5 +152,84 @@ mod tests {
             Kind::PermissionDenied
         );
         assert!(identity(&[("PI_SESSION_ID", "")]).unwrap().is_none());
+    }
+
+    #[test]
+    fn generic_session_resolves_custom_namespaces_and_treats_empty_as_absent() {
+        assert!(identity(&[("AGENT_POST_SESSION", "")]).unwrap().is_none());
+        assert_eq!(
+            identity(&[("AGENT_POST_SESSION", "orch:run1")])
+                .unwrap()
+                .unwrap()
+                .as_str(),
+            "orch:run1"
+        );
+        assert_eq!(
+            identity(&[
+                ("PI_SESSION_ID", ""),
+                ("CLAUDE_CODE_SESSION_ID", ""),
+                ("AGENT_POST_SESSION", "worker2:job_1-a.b"),
+                (
+                    "ANTIGRAVITY_SOURCE_METADATA",
+                    r#"{"rootConversationId":"ignored-for-generic"}"#
+                )
+            ])
+            .unwrap()
+            .unwrap()
+            .as_str(),
+            "worker2:job_1-a.b"
+        );
+        assert_eq!(
+            identity(&[("PI_SESSION_ID", "p1"), ("AGENT_POST_SESSION", "")])
+                .unwrap()
+                .unwrap()
+                .as_str(),
+            "pi:p1"
+        );
+    }
+
+    #[test]
+    fn generic_session_fails_closed_on_conflicts_and_disallowed_namespaces() {
+        for (var, value, generic) in [
+            ("CLAUDE_CODE_SESSION_ID", "c1", "orch:run1"),
+            ("CODEX_THREAD_ID", "t1", "orch:run1"),
+            ("PI_SESSION_ID", "p1", "orch:run1"),
+            ("ANTIGRAVITY_CONVERSATION_ID", "a1", "orch:run1"),
+            ("PI_SESSION_ID", "p1", "pi:p1"),
+            ("CLAUDE_CODE_SESSION_ID", "c1", "claude:c1"),
+        ] {
+            let err = identity(&[(var, value), ("AGENT_POST_SESSION", generic)]).unwrap_err();
+            assert_eq!(err.kind, Kind::PermissionDenied, "{var}+{generic}");
+        }
+
+        for rejected in [
+            "claude:c1",
+            "codex:t1",
+            "agy:a1",
+            "pi:p1",
+            "system:1",
+            "dm:1",
+            "Orch:run1",
+            "my-orch:run1",
+            "0orch:run1",
+            "orch",
+            ":run1",
+            "orch:",
+            "orch:../hostile",
+            "orch:a:b",
+            " ",
+        ] {
+            let err = identity(&[("AGENT_POST_SESSION", rejected)]).unwrap_err();
+            assert_eq!(err.kind, Kind::PermissionDenied, "{rejected}");
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let non_utf8 = OsString::from(std::ffi::OsStr::from_bytes(b"orch:\xff"));
+            let err = from_env(|name| (name == GENERIC_SESSION_ENV).then(|| non_utf8.clone()))
+                .unwrap_err();
+            assert_eq!(err.kind, Kind::PermissionDenied);
+        }
     }
 }

@@ -34,15 +34,22 @@ impl Sandboxed {
         self.root.path().join("rt/post.sock")
     }
     fn command(&self, who: &str, args: &[&str]) -> Command {
+        self.command_env(&[("PI_SESSION_ID", who)], args)
+    }
+    fn command_env(&self, envs: &[(&str, &str)], args: &[&str]) -> Command {
         let mut cmd = Command::new(AP);
         cmd.env_clear()
             .env("AGENT_POST_HOME", self.state())
             .env("AGENT_POST_RUNTIME_DIR", self.root.path().join("rt"))
-            .env("PI_SESSION_ID", who)
-            .env("AGENT_POST_IDLE_MS", "1000")
-            .args(args)
-            .stdin(Stdio::null());
+            .env("AGENT_POST_IDLE_MS", "1000");
+        for (key, value) in envs {
+            cmd.env(key, value);
+        }
+        cmd.args(args).stdin(Stdio::null());
         cmd
+    }
+    fn run_env(&self, envs: &[(&str, &str)], args: &[&str]) -> Value {
+        assert_json(self.command_env(envs, args).output().unwrap(), 0)
     }
     fn start(&mut self) {
         let daemon = self
@@ -457,4 +464,331 @@ fn nondestructive_attention_paginates_without_advancing_acceptance() {
         ap.run("bob", &["read", "--peek"])["data"]["items"][0]["body"],
         "```text\nsecond\n```"
     );
+}
+
+#[test]
+fn generic_session_identity_works_across_cli_commands() {
+    let mut ap = Sandboxed::new();
+    ap.start();
+    let orch_env = [("AGENT_POST_SESSION", "orch:run1")];
+    let joined = ap.run_env(&orch_env, &["join", "team"]);
+    assert_eq!(joined["data"]["changed"], true);
+    let orch_addr = joined["data"]["address"].as_str().unwrap().to_owned();
+    assert!(
+        orch_addr.starts_with("orch-") && orch_addr.len() == "orch-".len() + 4,
+        "unexpected address: {orch_addr}"
+    );
+    let rejoined = ap.run_env(&orch_env, &["join", "team"]);
+    assert_eq!(rejoined["data"]["changed"], false);
+    assert_eq!(rejoined["data"]["address"], orch_addr);
+
+    let bob_addr = ap.join("bob");
+    let orch_at = format!("@{orch_addr}");
+    let bob_at = format!("@{bob_addr}");
+
+    let who = ap.run_env(&orch_env, &["who", "team"]);
+    assert_eq!(who["data"]["total"], 2);
+    let items = who["data"]["items"].as_array().unwrap();
+    assert!(
+        items
+            .iter()
+            .any(|item| item["address"] == orch_addr && item["caller"] == true)
+    );
+    assert!(
+        items
+            .iter()
+            .any(|item| item["address"] == bob_addr && item["caller"] == false)
+    );
+
+    let status = ap.run_env(&orch_env, &["status"]);
+    assert_eq!(status["data"]["address"], orch_addr);
+    assert_eq!(status["data"]["unread"], 0);
+
+    let room_out = ap.run_env(
+        &orch_env,
+        &["post", "team", "--to", &bob_at, "--body", "from orch"],
+    );
+    assert_eq!(room_out["data"]["room"], "team");
+    assert_eq!(room_out["data"]["targets"][0]["address"], bob_addr);
+
+    let room_in = ap.run(
+        "bob",
+        &["post", "team", "--to", &orch_at, "--body", "to orch"],
+    );
+    assert_eq!(room_in["data"]["targets"][0]["address"], orch_addr);
+    assert_eq!(ap.run_env(&orch_env, &["status"])["data"]["unread"], 1);
+    let read_room = ap.run_env(&orch_env, &["read"]);
+    assert_eq!(
+        read_room["data"]["items"][0]["body"],
+        "```text\nto orch\n```"
+    );
+    assert_eq!(ap.run_env(&orch_env, &["status"])["data"]["unread"], 0);
+
+    let dm_out = ap.run_env(&orch_env, &["post", &bob_at, "--body", "dm from orch"]);
+    let dm_room = dm_out["data"]["room"].as_str().unwrap().to_owned();
+    let mut pair = [orch_addr.as_str(), bob_addr.as_str()];
+    pair.sort_unstable();
+    assert_eq!(dm_room, format!("dm:{}:{}", pair[0], pair[1]));
+
+    let dm_in = ap.run("bob", &["post", &orch_at, "--body", "dm to orch"]);
+    assert_eq!(dm_in["data"]["room"], dm_room);
+
+    let dm_history = ap.run_env(&orch_env, &["read", "--room", &dm_room]);
+    assert_eq!(dm_history["data"]["total"], 2);
+    assert_eq!(ap.run_env(&orch_env, &["status"])["data"]["unread"], 1);
+    let read_dm = ap.run_env(&orch_env, &["read"]);
+    assert_eq!(
+        read_dm["data"]["items"][0]["body"],
+        "```text\ndm to orch\n```"
+    );
+    assert_eq!(ap.run_env(&orch_env, &["status"])["data"]["unread"], 0);
+
+    assert_eq!(
+        ap.run_env(&orch_env, &["watch", &bob_at])["data"]["changed"],
+        true
+    );
+    assert_eq!(
+        ap.run_env(&orch_env, &["leave", "team"])["data"]["changed"],
+        true
+    );
+}
+
+#[test]
+fn generic_session_conflicts_and_invalid_namespaces_fail_closed_before_ipc() {
+    let ap = Sandboxed::new();
+    for envs in [
+        vec![("PI_SESSION_ID", "p1"), ("AGENT_POST_SESSION", "orch:run1")],
+        vec![("PI_SESSION_ID", "p1"), ("AGENT_POST_SESSION", "pi:p1")],
+        vec![
+            ("CLAUDE_CODE_SESSION_ID", "c1"),
+            ("AGENT_POST_SESSION", "claude:c1"),
+        ],
+        vec![
+            ("CODEX_THREAD_ID", "t1"),
+            ("AGENT_POST_SESSION", "orch:run1"),
+        ],
+        vec![
+            ("ANTIGRAVITY_CONVERSATION_ID", "a1"),
+            ("AGENT_POST_SESSION", "orch:run1"),
+        ],
+    ] {
+        for args in [&["join", "team"][..], &["status"][..], &["who"][..]] {
+            let failure = assert_json(ap.command_env(&envs, args).output().unwrap(), 3);
+            assert_eq!(failure["error"]["code"], "permission_denied");
+        }
+    }
+
+    for rejected in [
+        "Orch:run1",
+        "my-orch:run1",
+        "system:1",
+        "dm:1",
+        "claude:c1",
+        "codex:t1",
+        "agy:a1",
+        "pi:p1",
+        "orch:../bad",
+        "orch",
+    ] {
+        let failure = assert_json(
+            ap.command_env(&[("AGENT_POST_SESSION", rejected)], &["join", "team"])
+                .output()
+                .unwrap(),
+            3,
+        );
+        assert_eq!(failure["error"]["code"], "permission_denied", "{rejected}");
+    }
+
+    assert!(
+        !ap.state().exists(),
+        "rejected identity must not create store"
+    );
+    assert!(
+        !ap.socket().exists(),
+        "rejected identity must not start daemon"
+    );
+
+    // Local commands that bypass identity::resolve() still work with multiple env vars set.
+    let conflicted = [("PI_SESSION_ID", "p1"), ("AGENT_POST_SESSION", "orch:run1")];
+    ap.run_env(&conflicted, &["--help"]);
+    ap.run_env(&conflicted, &["schema"]);
+    ap.run_env(&conflicted, &["skill", "show"]);
+
+    // Verify zero store mutation even when a daemon and store already exist.
+    let mut live = Sandboxed::new();
+    live.start();
+    live.join("alice");
+    let before = live.run_env(&[], &["status"]);
+    for envs in [
+        vec![
+            ("PI_SESSION_ID", "alice"),
+            ("AGENT_POST_SESSION", "pi:alice"),
+        ],
+        vec![("AGENT_POST_SESSION", "system:1")],
+        vec![("AGENT_POST_SESSION", "dm:1")],
+        vec![("AGENT_POST_SESSION", "claude:c1")],
+        vec![("AGENT_POST_SESSION", "my-orch:run1")],
+    ] {
+        let failure = assert_json(
+            live.command_env(&envs, &["join", "team"]).output().unwrap(),
+            3,
+        );
+        assert_eq!(failure["error"]["code"], "permission_denied");
+    }
+    let after = live.run_env(&[], &["status"]);
+    assert_eq!(after["data"]["watermark"], before["data"]["watermark"]);
+    assert_eq!(after["data"]["sessions"], before["data"]["sessions"]);
+    assert_eq!(after["data"]["rooms"], before["data"]["rooms"]);
+    assert_eq!(after["data"]["posts"], before["data"]["posts"]);
+}
+
+#[test]
+fn builtin_harness_vars_and_agy_root_conversation_normalization_keep_working() {
+    let mut ap = Sandboxed::new();
+    ap.start();
+    let claude = ap.run_env(&[("CLAUDE_CODE_SESSION_ID", "c1")], &["join", "team"]);
+    assert!(
+        claude["data"]["address"]
+            .as_str()
+            .unwrap()
+            .starts_with("claude-")
+    );
+    let codex = ap.run_env(&[("CODEX_THREAD_ID", "t1")], &["join", "team"]);
+    assert!(
+        codex["data"]["address"]
+            .as_str()
+            .unwrap()
+            .starts_with("codex-")
+    );
+    let pi = ap.run_env(
+        &[("PI_SESSION_ID", "p1"), ("AGENT_POST_SESSION", "")],
+        &["join", "team"],
+    );
+    assert!(pi["data"]["address"].as_str().unwrap().starts_with("pi-"));
+
+    let agy_child_a = ap.run_env(
+        &[
+            ("ANTIGRAVITY_CONVERSATION_ID", "child-a"),
+            (
+                "ANTIGRAVITY_SOURCE_METADATA",
+                r#"{"rootConversationId":"root-conv-1"}"#,
+            ),
+        ],
+        &["join", "team"],
+    );
+    let agy_addr = agy_child_a["data"]["address"].as_str().unwrap().to_owned();
+    assert!(agy_addr.starts_with("agy-"));
+    assert_eq!(agy_child_a["data"]["changed"], true);
+
+    let agy_child_b = ap.run_env(
+        &[
+            ("ANTIGRAVITY_CONVERSATION_ID", "child-b"),
+            (
+                "ANTIGRAVITY_SOURCE_METADATA",
+                r#"{"rootConversationId":"root-conv-1"}"#,
+            ),
+        ],
+        &["join", "team"],
+    );
+    assert_eq!(agy_child_b["data"]["address"], agy_addr);
+    assert_eq!(agy_child_b["data"]["changed"], false);
+}
+
+#[test]
+fn preexisting_v1_store_preserves_legacy_sessions_and_dms() {
+    let ap = Sandboxed::new();
+    fs::create_dir_all(ap.state()).unwrap();
+    fs::set_permissions(ap.state(), fs::Permissions::from_mode(0o700)).unwrap();
+    let db_path = ap.state().join("post.db");
+    let legacy_post_id = Uuid::new_v4().to_string();
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(include_str!("../src/store/v1.sql"))
+            .unwrap();
+        conn.pragma_update(None, "user_version", 1).unwrap();
+        conn.execute(
+            "INSERT INTO state(singleton,id,rev,floor_rev,floor_ordinal) VALUES (1,?1,5,0,0)",
+            [Uuid::new_v4().to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session(id,address) VALUES ('pi:alice','pi-1234'),('claude:bob','claude-5678')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO room(id,kind) VALUES ('team','team'),('dm:claude-5678:pi-1234','dm')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO member(room,session,joined_rev,left_rev) VALUES
+                ('team','pi:alice',1,NULL),
+                ('team','claude:bob',2,NULL),
+                ('dm:claude-5678:pi-1234','pi:alice',3,NULL),
+                ('dm:claude-5678:pi-1234','claude:bob',3,NULL)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO post(id,room,seq,rev,ordinal,author,body,reply_to,intent,at,result)
+             VALUES (?1,'dm:claude-5678:pi-1234',1,4,1,'pi:alice','legacy dm',NULL,NULL,1000,NULL)",
+            [&legacy_post_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO mention(post,session) VALUES (?1,'claude:bob')",
+            [&legacy_post_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO change(rev,ordinal,kind,room,ref,at) VALUES (5,1,'post','dm:claude-5678:pi-1234',?1,1000)",
+            [&legacy_post_id],
+        )
+        .unwrap();
+    }
+    fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let alice = ap.run_env(&[("PI_SESSION_ID", "alice")], &["join", "team"]);
+    assert_eq!(alice["data"]["address"], "pi-1234");
+    assert_eq!(alice["data"]["changed"], false);
+
+    let bob = ap.run_env(&[("CLAUDE_CODE_SESSION_ID", "bob")], &["join", "team"]);
+    assert_eq!(bob["data"]["address"], "claude-5678");
+    assert_eq!(bob["data"]["changed"], false);
+
+    let dm_history = ap.run_env(
+        &[("CLAUDE_CODE_SESSION_ID", "bob")],
+        &["read", "--room", "dm:claude-5678:pi-1234"],
+    );
+    assert_eq!(dm_history["data"]["total"], 1);
+    assert_eq!(dm_history["data"]["items"][0]["id"], legacy_post_id);
+    assert_eq!(dm_history["data"]["items"][0]["author"], "pi-1234");
+
+    let follow_up = ap.run_env(
+        &[("PI_SESSION_ID", "alice")],
+        &["post", "@claude-5678", "--body", "still same dm"],
+    );
+    assert_eq!(follow_up["data"]["room"], "dm:claude-5678:pi-1234");
+    assert_eq!(follow_up["data"]["seq"], 2);
+
+    let orch = ap.run_env(&[("AGENT_POST_SESSION", "orch:run1")], &["join", "team"]);
+    let orch_addr = orch["data"]["address"].as_str().unwrap().to_owned();
+    assert!(orch_addr.starts_with("orch-"));
+    let orch_dm = ap.run_env(
+        &[("AGENT_POST_SESSION", "orch:run1")],
+        &["post", "@pi-1234", "--body", "hello legacy"],
+    );
+    assert_eq!(orch_dm["data"]["room"], format!("dm:{orch_addr}:pi-1234"));
+
+    assert_eq!(
+        ap.run_env(&[], &["daemon", "stop"])["data"]["changed"],
+        true
+    );
+
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let version: i64 = conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 1);
 }
