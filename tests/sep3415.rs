@@ -895,13 +895,17 @@ fn operator_snapshot_paginates_large_store_under_frame_limit_and_detects_conflic
         .iter()
         .find(|method| method["name"] == "ap.snapshot")
         .unwrap();
-    let param_names: Vec<_> = snapshot_method["params"]
-        .as_array()
-        .unwrap()
+    let params = snapshot_method["params"].as_array().unwrap();
+    let param_names: Vec<_> = params
         .iter()
         .map(|param| param["name"].as_str().unwrap())
         .collect();
     assert_eq!(param_names, vec!["limit", "page_cursor"]);
+    assert_eq!(
+        params[0]["schema"],
+        json!({"type": "integer", "minimum": 1, "maximum": 256})
+    );
+    assert_eq!(params[1]["schema"], json!({"type": ["string", "null"]}));
 
     drop(op);
     drop(bob);

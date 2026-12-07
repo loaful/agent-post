@@ -337,12 +337,17 @@ pub fn openrpc() -> Value {
     let methods = METHODS.iter().map(|method| {
         let params: Vec<_> = method.fields.iter().map(|field| {
             let name = field.trim_end_matches('!');
-            let schema = match name {
-                "dry_run" | "watch" | "off" => json!({"type":"boolean"}),
-                "offset" | "limit" | "after" | "heartbeatMs" | "maxAgeMs" | "maxEvents" | "generation" => json!({"type":"integer","minimum":0}),
-                "arguments" | "_meta" => json!({"type":"object"}),
-                "mentions" | "ids" => json!({"type":"array","items":{"type":"string"}}),
-                "cursor" | "page_cursor" => json!({"type":["string","null"]}),
+            let schema = match (method.name, name) {
+                ("ap.snapshot", "limit") => json!({"type":"integer","minimum":1,"maximum":256}),
+                (_, "dry_run" | "watch" | "off") => json!({"type":"boolean"}),
+                (
+                    _,
+                    "offset" | "limit" | "after" | "heartbeatMs" | "maxAgeMs" | "maxEvents"
+                    | "generation",
+                ) => json!({"type":"integer","minimum":0}),
+                (_, "arguments" | "_meta") => json!({"type":"object"}),
+                (_, "mentions" | "ids") => json!({"type":"array","items":{"type":"string"}}),
+                (_, "cursor" | "page_cursor") => json!({"type":["string","null"]}),
                 _ => json!({"type":"string"}),
             };
             json!({"name":name,"required":field.ends_with('!'),"schema":schema})

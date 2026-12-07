@@ -358,7 +358,11 @@ fn run(
         let invocation = registry::parse(&tokens)?;
         format = Format::configured(&invocation.args, tty);
         verb = invocation.command.map(|cmd| cmd.name);
-        if verb == Some("mcp") && !invocation.args.has("help") {
+        if matches!(verb, Some("mcp" | "operator"))
+            && !invocation.args.has("help")
+            && !invocation.args.has("json")
+            && invocation.args.get("output") != Some("json")
+        {
             format = Format::Pretty;
         }
         match dispatch(invocation, &mut meta)? {

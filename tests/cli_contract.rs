@@ -850,6 +850,7 @@ fn operator_schema_help_skill_exclusion_and_session_env_veto() {
         ("AGENT_POST_SESSION", "malformed/no-colon"),
         ("PI_SESSION_ID", "../malformed"),
     ] {
+        // Default `ap operator` routes local CLI errors to stderr so raw JSON-RPC stdout stays clean.
         let mut cmd = Command::new(AP);
         cmd.env_clear()
             .env("AGENT_POST_HOME", ap.state())
@@ -857,21 +858,59 @@ fn operator_schema_help_skill_exclusion_and_session_env_veto() {
             .env(var, value)
             .arg("operator")
             .stdin(Stdio::null());
-        let refused = assert_json(cmd.output().unwrap(), 3);
+        let refused = cmd.output().unwrap();
         assert_eq!(
-            refused["error"]["code"], "permission_denied",
-            "expected {var}={value} to fail closed with permission_denied"
+            refused.status.code(),
+            Some(3),
+            "expected {var}={value} to fail closed with exit 3"
+        );
+        assert!(
+            refused.stdout.is_empty(),
+            "expected empty stdout for {var}={value}, got {:?}",
+            String::from_utf8_lossy(&refused.stdout)
+        );
+        let stderr = String::from_utf8(refused.stderr).unwrap();
+        assert!(stderr.contains("ap:"));
+        assert!(stderr.contains("Unread: unknown"));
+
+        // Explicit `--json` still emits the structured CLI error envelope.
+        let mut json_cmd = Command::new(AP);
+        json_cmd
+            .env_clear()
+            .env("AGENT_POST_HOME", ap.state())
+            .env("AGENT_POST_RUNTIME_DIR", ap.root.path().join("rt"))
+            .env(var, value)
+            .args(["operator", "--json"])
+            .stdin(Stdio::null());
+        let refused_json = assert_json(json_cmd.output().unwrap(), 3);
+        assert_eq!(
+            refused_json["error"]["code"], "permission_denied",
+            "expected {var}={value} with --json to fail closed with permission_denied"
         );
     }
 
     let multiple = assert_json(
-        ap.command("alice", &["operator"])
+        ap.command("alice", &["operator", "-o", "json"])
             .env("AGENT_POST_SESSION", "orch:run1")
             .output()
             .unwrap(),
         3,
     );
     assert_eq!(multiple["error"]["code"], "permission_denied");
+
+    // Local runtime path errors on default `ap operator` also stay off stdout.
+    let mut bad_home = Command::new(AP);
+    bad_home
+        .env_clear()
+        .env("AGENT_POST_HOME", "relative-path")
+        .env("AGENT_POST_RUNTIME_DIR", ap.root.path().join("rt"))
+        .arg("operator")
+        .stdin(Stdio::null());
+    let bad_home_out = bad_home.output().unwrap();
+    assert_eq!(bad_home_out.status.code(), Some(2));
+    assert!(bad_home_out.stdout.is_empty());
+    let bad_home_stderr = String::from_utf8(bad_home_out.stderr).unwrap();
+    assert!(bad_home_stderr.contains("ap:"));
 
     let pretty = ap
         .command("alice", &["operator", "--pretty"])
