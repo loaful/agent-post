@@ -61,7 +61,7 @@ fn inspect(path: &Path, owners: &mut Vec<(String, String)>) {
 }
 
 #[test]
-fn only_the_envelope_writer_and_raw_mcp_relay_can_open_stdout() {
+fn only_the_envelope_writer_and_raw_stdio_relay_can_open_stdout() {
     let mut actual = Vec::new();
     inspect(Path::new("src"), &mut actual);
     actual.sort();
@@ -69,7 +69,7 @@ fn only_the_envelope_writer_and_raw_mcp_relay_can_open_stdout() {
         actual,
         [
             ("src/cli/output.rs".into(), "emit".into()),
-            ("src/runtime.rs".into(), "mcp_relay".into())
+            ("src/runtime.rs".into(), "stdio_relay".into())
         ]
     );
 }

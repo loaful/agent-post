@@ -19,6 +19,7 @@ pub enum Verb {
     SkillShow,
     SkillInstall,
     Mcp,
+    Operator,
     Daemon,
     DaemonStop,
 }
@@ -572,6 +573,18 @@ pub const COMMANDS: &[Command] = &[
         true,
         false,
         ["ap mcp", "ap mcp --help"]
+    ),
+    command!(
+        Operator,
+        "operator",
+        "operator",
+        "Relay raw newline-delimited operator JSON-RPC over stdio.",
+        None,
+        &[],
+        ReadOnly,
+        true,
+        false,
+        ["ap operator", "ap operator --help"]
     ),
     command!(
         Daemon,

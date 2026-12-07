@@ -21,15 +21,19 @@ struct Service {
 
 impl Service {
     fn new() -> Self {
-        let mut service = Self {
+        let mut service = Self::stopped();
+        service.start();
+        service
+    }
+
+    fn stopped() -> Self {
+        Self {
             child: None,
             tmp: tempfile::Builder::new()
                 .prefix("ap-s2-")
                 .tempdir_in("/tmp")
                 .unwrap(),
-        };
-        service.start();
-        service
+        }
     }
 
     fn command(&self, name: &str) -> Command {
@@ -93,8 +97,11 @@ impl Service {
     }
 
     fn relay(&self) -> Relay {
-        let mut child = self
-            .command("mcp")
+        self.relay_command(self.command("mcp"))
+    }
+
+    fn relay_command(&self, mut command: Command) -> Relay {
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -636,6 +643,224 @@ fn custom_namespace_mcp_wake_and_raw_rpc_preserve_builtin_and_custom_scopes() {
     );
     assert_eq!(replay["events"].as_array().unwrap().len(), 1);
     assert_eq!(replay["events"][0]["eventId"], event["eventId"]);
+}
+
+#[test]
+fn operator_relay_auto_starts_reads_streams_facts_denies_writes_and_supports_one_shot() {
+    let service = Service::stopped();
+    assert!(!service.socket().exists());
+
+    // Empty session env vars are treated as absent and allow ap operator to connect.
+    let mut op_cmd = service.command("operator");
+    op_cmd
+        .env("PI_SESSION_ID", "")
+        .env("AGENT_POST_SESSION", "");
+    let mut op = service.relay_command(op_cmd);
+
+    let initial = op.peer.call("ap.snapshot", json!({}));
+    assert!(service.socket().exists());
+    assert_eq!(initial["rooms"], json!([]));
+    assert!(initial["cursor"].is_string());
+
+    let mut alice = service.cli("pi:alice");
+    let mut bob = service.cli("pi:bob");
+    let alice_addr = join(&mut alice, "team");
+    let bob_addr = join(&mut bob, "team");
+    let room_post = post(&mut alice, "team", &bob_addr, "room body for operator");
+    let dm_post = alice.call(
+        "ap.post",
+        json!({"id":Uuid::new_v4(),"target":format!("@{bob_addr}"),"mentions":[],"body":"dm body for operator"}),
+    );
+    let dm_room = dm_post["room"].as_str().unwrap().to_owned();
+    let bob_page = bob.call("ap.peek", json!({"limit":1}));
+    let bob_token = bob_page["token"].as_str().unwrap().to_owned();
+
+    // Operator reads: ap.snapshot, ap.who, ap.history (room + DM), ap.get (room + DM).
+    let snap = op.peer.call("ap.snapshot", json!({}));
+    assert!(
+        snap["rooms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|room| room["id"] == "team")
+    );
+    assert!(
+        snap["rooms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|room| room["id"] == dm_room)
+    );
+    let who_all = op.peer.call("ap.who", json!({}));
+    assert_eq!(who_all["total"], 2);
+    let who_team = op.peer.call("ap.who", json!({"room":"team"}));
+    assert_eq!(who_team["total"], 2);
+    let team_history = op.peer.call("ap.history", json!({"room":"team"}));
+    assert_eq!(team_history["items"][0]["body"], "room body for operator");
+    let dm_history = op.peer.call("ap.history", json!({"room":dm_room}));
+    assert_eq!(dm_history["items"][0]["body"], "dm body for operator");
+    let fetched = op
+        .peer
+        .call("ap.get", json!({"ids":[room_post["id"], dm_post["id"]]}));
+    assert_eq!(fetched["total"], 2);
+    assert_eq!(fetched["items"][0]["body"], "room body for operator");
+    assert_eq!(fetched["items"][1]["body"], "dm body for operator");
+
+    // Operator event discovery, poll, and live stream for `fact`.
+    let listed = op.peer.call("events/list", json!({}));
+    assert_eq!(listed["events"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["events"][0]["name"], "fact");
+    let polled = op.peer.call(
+        "events/poll",
+        json!({"name":"fact","cursor":initial["cursor"]}),
+    );
+    assert!(
+        polled["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["data"]["kind"] == "post")
+    );
+    assert!(!polled.to_string().contains("room body for operator"));
+    assert!(!polled.to_string().contains("dm body for operator"));
+
+    let stream_id = json!("op-facts");
+    op.peer.request(
+        stream_id.clone(),
+        "events/stream",
+        json!({"name":"fact","cursor":null,"heartbeatMs":100}),
+    );
+    let active = op.peer.event(&stream_id, "active");
+    assert_eq!(active["truncated"], false);
+    let live_post = post(&mut bob, "team", &alice_addr, "live fact body");
+    let fact_event = op.peer.event(&stream_id, "event");
+    assert_eq!(fact_event["name"], "fact");
+    assert_eq!(fact_event["data"]["kind"], "post");
+    assert_eq!(fact_event["data"]["ref"], live_post["id"]);
+    assert!(!fact_event.to_string().contains("live fact body"));
+    op.peer.cancel(stream_id);
+
+    // Operator denies all write methods and `wake` subscriptions.
+    assert_eq!(
+        op.peer.response(
+            "ap.post",
+            json!({"id":Uuid::new_v4(),"target":"team","mentions":[],"body":"denied"})
+        )["error"]["code"],
+        -32003
+    );
+    assert_eq!(
+        op.peer.response("ap.join", json!({"room":"team"}))["error"]["code"],
+        -32003
+    );
+    assert_eq!(
+        op.peer.response("ap.leave", json!({"room":"team"}))["error"]["code"],
+        -32003
+    );
+    assert_eq!(
+        op.peer.response("ap.accept", json!({"token":bob_token}))["error"]["code"],
+        -32003
+    );
+    assert_eq!(
+        op.peer.response("ap.stop", json!({}))["error"]["code"],
+        -32003
+    );
+    assert_eq!(
+        op.peer
+            .response("ap.watch", json!({"target":format!("@{bob_addr}")}))["error"]["code"],
+        -32003
+    );
+    assert_eq!(
+        op.peer.response("ap.peek", json!({}))["error"]["code"],
+        -32003
+    );
+    assert_eq!(
+        op.peer.response(
+            "events/stream",
+            json!({"name":"wake","arguments":{"session":"pi:bob"},"cursor":null})
+        )["error"]["code"],
+        -32024
+    );
+    assert_eq!(
+        op.peer.response(
+            "events/poll",
+            json!({"name":"wake","arguments":{"session":"pi:bob"},"cursor":null})
+        )["error"]["code"],
+        -32024
+    );
+
+    // One-shot piped ap.snapshot emits the full response and exits cleanly.
+    let mut oneshot = service
+        .command("operator")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = oneshot.stdin.take().unwrap();
+        stdin
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ap.snapshot\",\"params\":{}}\n")
+            .unwrap();
+    }
+    let output = oneshot.wait_with_output().unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr={:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stderr.is_empty());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 1);
+    let reply: Value = serde_json::from_str(lines[0]).unwrap();
+    assert_eq!(reply["jsonrpc"], "2.0");
+    assert_eq!(reply["id"], 1);
+    assert!(reply["result"]["cursor"].is_string());
+    assert!(
+        reply["result"]["rooms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|room| room["id"] == "team")
+    );
+
+    // ap mcp remains strictly Role::AgentMcp: rejects native ap.* methods and `fact`.
+    let mut mcp = service.relay();
+    assert_eq!(
+        mcp.peer.response("ap.snapshot", json!({}))["error"]["code"],
+        -32003
+    );
+    assert_eq!(
+        mcp.peer.response("ap.who", json!({}))["error"]["code"],
+        -32003
+    );
+    assert_eq!(
+        mcp.peer.response("ap.history", json!({"room":"team"}))["error"]["code"],
+        -32003
+    );
+    assert_eq!(
+        mcp.peer
+            .response("ap.get", json!({"ids":[room_post["id"]]}))["error"]["code"],
+        -32003
+    );
+    assert_eq!(
+        mcp.peer.response("events/poll", json!({"name":"fact"}))["error"]["code"],
+        -32024
+    );
+    assert_eq!(
+        mcp.peer.response("events/stream", json!({"name":"fact"}))["error"]["code"],
+        -32024
+    );
+
+    drop(op);
+    drop(mcp);
+    alice.call("ap.stop", json!({}));
+    let deadline = Instant::now() + THRESHOLD;
+    while service.socket().exists() {
+        assert!(Instant::now() < deadline, "daemon did not stop");
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 
 struct BoundedPipe(ChildStdout);

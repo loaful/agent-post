@@ -792,3 +792,97 @@ fn preexisting_v1_store_preserves_legacy_sessions_and_dms() {
         .unwrap();
     assert_eq!(version, 1);
 }
+
+#[test]
+fn operator_schema_help_skill_exclusion_and_session_env_veto() {
+    let ap = Sandboxed::new();
+    let schema = ap.run("", &["schema"]);
+    assert!(
+        schema["data"]["cli"]["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|cmd| cmd["name"] == "operator"
+                && cmd["mutating"] == false
+                && cmd["supports_dry_run"] == false
+                && cmd["confirmation_tier"] == "none")
+    );
+    let operator_schema = ap.run("", &["schema", "operator"]);
+    assert_eq!(operator_schema["data"]["name"], "operator");
+    assert_eq!(operator_schema["data"]["usage"], "operator");
+
+    let top_help = ap.run("", &["--help"]);
+    assert!(
+        top_help["data"]["help"]
+            .as_str()
+            .unwrap()
+            .contains("operator")
+    );
+    let op_help = ap.run("alice", &["operator", "--help"]);
+    assert!(
+        op_help["data"]["help"]
+            .as_str()
+            .unwrap()
+            .contains("ap operator")
+    );
+
+    let skill_text = ap.run("", &["skill"])["data"]["content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(!skill_text.contains("ap operator"));
+    assert_eq!(
+        skill_text,
+        ap.run("", &["skill", "show"])["data"]["content"]
+            .as_str()
+            .unwrap()
+    );
+
+    let mcp_flag = assert_json(ap.command("", &["mcp", "--operator"]).output().unwrap(), 2);
+    assert_eq!(mcp_flag["error"]["code"], "usage");
+
+    for (var, value) in [
+        ("CLAUDE_CODE_SESSION_ID", "claude-1"),
+        ("CODEX_THREAD_ID", "codex-1"),
+        ("PI_SESSION_ID", "pi-1"),
+        ("ANTIGRAVITY_CONVERSATION_ID", "agy-1"),
+        ("AGENT_POST_SESSION", "orch:run1"),
+        ("AGENT_POST_SESSION", "malformed/no-colon"),
+        ("PI_SESSION_ID", "../malformed"),
+    ] {
+        let mut cmd = Command::new(AP);
+        cmd.env_clear()
+            .env("AGENT_POST_HOME", ap.state())
+            .env("AGENT_POST_RUNTIME_DIR", ap.root.path().join("rt"))
+            .env(var, value)
+            .arg("operator")
+            .stdin(Stdio::null());
+        let refused = assert_json(cmd.output().unwrap(), 3);
+        assert_eq!(
+            refused["error"]["code"], "permission_denied",
+            "expected {var}={value} to fail closed with permission_denied"
+        );
+    }
+
+    let multiple = assert_json(
+        ap.command("alice", &["operator"])
+            .env("AGENT_POST_SESSION", "orch:run1")
+            .output()
+            .unwrap(),
+        3,
+    );
+    assert_eq!(multiple["error"]["code"], "permission_denied");
+
+    let pretty = ap
+        .command("alice", &["operator", "--pretty"])
+        .output()
+        .unwrap();
+    assert_eq!(pretty.status.code(), Some(3));
+    assert!(pretty.stdout.is_empty());
+    let stderr = String::from_utf8(pretty.stderr).unwrap();
+    assert!(stderr.contains("ap:"));
+    assert!(stderr.contains("Unread: unknown"));
+
+    assert!(!ap.socket().exists());
+    assert!(!ap.state().exists());
+}

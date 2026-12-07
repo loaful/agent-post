@@ -104,7 +104,12 @@ pub fn dispatch(invocation: Invocation, meta: &mut Meta) -> Result<Action> {
             ));
         }
         Verb::Mcp => {
-            runtime::mcp_relay()?;
+            runtime::stdio_relay(Role::AgentMcp)?;
+            return Ok(Action::Raw(0));
+        }
+        Verb::Operator => {
+            identity::ensure_no_session()?;
+            runtime::stdio_relay(Role::Operator)?;
             return Ok(Action::Raw(0));
         }
         Verb::Daemon if args.has("foreground") && !args.has("dry-run") => {

@@ -104,6 +104,26 @@ fn resolve_generic(raw: OsString) -> Result<Option<Principal>> {
     Ok(Some(principal))
 }
 
+fn session_env_vars() -> impl Iterator<Item = &'static str> {
+    SESSION_ENV
+        .iter()
+        .map(|(_, var)| *var)
+        .chain(std::iter::once(GENERIC_SESSION_ENV))
+}
+
+pub(super) fn ensure_no_session() -> Result<()> {
+    ensure_no_session_in(|name| env::var_os(name))
+}
+
+fn ensure_no_session_in(get: impl Fn(&str) -> Option<OsString>) -> Result<()> {
+    if session_env_vars().any(|var| get(var).is_some_and(|value| !value.is_empty())) {
+        return Err(denied(
+            "Operator mode requires no session identity variables in the environment. Unset session identity variables before running ap operator.",
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -231,5 +251,67 @@ mod tests {
                 .unwrap_err();
             assert_eq!(err.kind, Kind::PermissionDenied);
         }
+    }
+
+    #[test]
+    fn operator_env_vetoes_any_non_empty_session_variable() {
+        let check = |values: &[(&str, OsString)]| {
+            ensure_no_session_in(|name| {
+                values
+                    .iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| value.clone())
+            })
+        };
+
+        assert!(check(&[]).is_ok());
+        assert!(
+            check(&[
+                ("CLAUDE_CODE_SESSION_ID", OsString::from("")),
+                ("CODEX_THREAD_ID", OsString::from("")),
+                ("PI_SESSION_ID", OsString::from("")),
+                ("ANTIGRAVITY_CONVERSATION_ID", OsString::from("")),
+                ("AGENT_POST_SESSION", OsString::from("")),
+            ])
+            .is_ok()
+        );
+
+        for var in session_env_vars() {
+            assert_eq!(
+                check(&[(var, OsString::from("valid-id"))])
+                    .unwrap_err()
+                    .kind,
+                Kind::PermissionDenied,
+                "expected {var} to veto operator mode"
+            );
+            assert_eq!(
+                check(&[(var, OsString::from("../malformed"))])
+                    .unwrap_err()
+                    .kind,
+                Kind::PermissionDenied,
+                "expected malformed {var} to veto operator mode"
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStringExt;
+                assert_eq!(
+                    check(&[(var, OsString::from_vec(vec![0xff]))])
+                        .unwrap_err()
+                        .kind,
+                    Kind::PermissionDenied,
+                    "expected non-UTF-8 {var} to veto operator mode"
+                );
+            }
+        }
+
+        assert_eq!(
+            check(&[
+                ("PI_SESSION_ID", OsString::from("a")),
+                ("AGENT_POST_SESSION", OsString::from("orch:1")),
+            ])
+            .unwrap_err()
+            .kind,
+            Kind::PermissionDenied
+        );
     }
 }

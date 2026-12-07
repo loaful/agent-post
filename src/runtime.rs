@@ -501,10 +501,9 @@ impl Client {
     }
 }
 
-pub fn mcp_relay() -> Result<()> {
+pub fn stdio_relay(role: Role) -> Result<()> {
     let paths = Paths::load()?;
-    let client =
-        Client::open(&paths, Role::AgentMcp, None, true)?.expect("spawn returns a connection");
+    let client = Client::open(&paths, role, None, true)?.expect("spawn returns a connection");
     let mut socket = client.into_stream();
     socket.set_read_timeout(None).map_err(runtime_fault)?;
     let mut input_socket = socket.try_clone().map_err(runtime_fault)?;
@@ -513,6 +512,8 @@ pub fn mcp_relay() -> Result<()> {
         let _ = io::copy(&mut io::stdin().lock(), &mut input_socket);
         let _ = input_socket.shutdown(std::net::Shutdown::Write);
     });
-    io::copy(&mut socket, &mut io::stdout().lock()).map_err(runtime_fault)?;
+    let mut stdout = io::stdout().lock();
+    io::copy(&mut socket, &mut stdout).map_err(runtime_fault)?;
+    stdout.flush().map_err(runtime_fault)?;
     Ok(())
 }

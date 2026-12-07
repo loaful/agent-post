@@ -1,4 +1,7 @@
-use super::{output, registry::COMMANDS};
+use super::{
+    output,
+    registry::{COMMANDS, Verb},
+};
 use crate::{kernel::Result, runtime::Paths};
 use serde_json::{Value, json};
 
@@ -7,7 +10,10 @@ const MARKER: &str = "<!-- Registry table follows. -->";
 
 fn generated() -> String {
     let mut entries = String::new();
-    for command in COMMANDS {
+    for command in COMMANDS
+        .iter()
+        .filter(|command| command.verb != Verb::Operator)
+    {
         entries.push_str(&format!("- `ap {}`. {}\n", command.syntax, command.summary));
     }
     entries
