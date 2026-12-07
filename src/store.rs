@@ -2,6 +2,7 @@ mod query;
 
 #[cfg(test)]
 pub use query::IssuedPage;
+pub use query::{SnapshotCursor, SnapshotKey};
 
 use crate::kernel::{self, Fault, Kind, Millis, Position, Principal, Reachability, Result};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};

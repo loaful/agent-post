@@ -9,6 +9,8 @@ use serde_json::{Value, json};
 
 const DEFAULT_PAGE: i64 = 20;
 const MAX_PAGE: i64 = 32;
+const DEFAULT_SNAPSHOT_PAGE: i64 = 256;
+const MAX_SNAPSHOT_PAGE: i64 = 256;
 
 fn limit(value: Option<i64>) -> Result<i64> {
     let limit = value.unwrap_or(DEFAULT_PAGE);
@@ -16,6 +18,14 @@ fn limit(value: Option<i64>) -> Result<i64> {
         return Err(Fault::usage("Set limit from 1 to 32."));
     }
     Ok(limit)
+}
+
+fn snapshot_limit(value: Option<i64>) -> Result<usize> {
+    let limit = value.unwrap_or(DEFAULT_SNAPSHOT_PAGE);
+    if !(1..=MAX_SNAPSHOT_PAGE).contains(&limit) {
+        return Err(Fault::usage("Set limit from 1 to 256."));
+    }
+    Ok(limit as usize)
 }
 
 fn offset(value: Option<i64>) -> Result<i64> {
@@ -106,6 +116,13 @@ struct Get {
 struct Stop {
     #[serde(default)]
     dry_run: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Snapshot {
+    limit: Option<i64>,
+    page_cursor: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -261,10 +278,33 @@ impl Hub {
                 self.store.status(peer.principal.as_ref())
             }
             "ap.snapshot" if peer.role == Role::Operator => {
-                wire::params::<Empty>(args)?;
-                let mut snapshot = self.store.snapshot()?;
-                snapshot["cursor"] = json!(self.codec.snapshot_cursor(self.store.head()?));
-                Ok(snapshot)
+                let request = wire::params::<Snapshot>(args)?;
+                let limit = match (request.limit, request.page_cursor.as_deref()) {
+                    (Some(value), _) => Some(snapshot_limit(Some(value))?),
+                    (None, Some(_)) => Some(snapshot_limit(None)?),
+                    (None, None) => None,
+                };
+                let after = request
+                    .page_cursor
+                    .as_deref()
+                    .map(|token| self.codec.snapshot_page(token))
+                    .transpose()?;
+                let page = self.store.snapshot_page(after.as_ref(), limit)?;
+                let next_page_cursor = page
+                    .next
+                    .as_ref()
+                    .map(|cursor| self.codec.issue_snapshot_page(cursor));
+                let truncated = next_page_cursor.is_some();
+                Ok(json!({
+                    "watermark": page.watermark,
+                    "sessions": page.sessions,
+                    "rooms": page.rooms,
+                    "members": page.members,
+                    "watches": page.watches,
+                    "cursor": self.codec.snapshot_cursor(page.watermark),
+                    "truncated": truncated,
+                    "next_page_cursor": next_page_cursor,
+                }))
             }
             "ap.snapshot" => Err(Fault::new(
                 Kind::PermissionDenied,

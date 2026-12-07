@@ -1,6 +1,6 @@
 use crate::{
     kernel::{self, Fault, Kind, Millis, Position, Principal, Result, WAKE_HINT},
-    store::Store,
+    store::{SnapshotCursor, SnapshotKey, Store},
     wire::{self, Id, Peer, Role},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -20,6 +20,8 @@ use std::{
 pub const NEXT_POLL_MS: u64 = 1000;
 const DEFAULT_HEARTBEAT_MS: u64 = 30_000;
 const MAX_BATCH: i64 = 64;
+const MAX_SNAPSHOT_PAGE_TOKEN: usize = 512;
+const SNAPSHOT_TAG_LEN: usize = 32;
 const PROTOCOL_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -285,6 +287,73 @@ impl CursorCodec {
         self.encode("cursor", &Topic::Fact, at)
     }
 
+    pub fn issue_snapshot_page(&self, cursor: &SnapshotCursor) -> String {
+        let mut payload = Vec::with_capacity(64);
+        payload.extend_from_slice(&cursor.watermark.rev.to_be_bytes());
+        payload.extend_from_slice(&cursor.watermark.ordinal.to_be_bytes());
+        match &cursor.last {
+            SnapshotKey::Session(address) => {
+                payload.push(0);
+                push_str(&mut payload, address);
+            }
+            SnapshotKey::Room(id) => {
+                payload.push(1);
+                push_str(&mut payload, id);
+            }
+            SnapshotKey::Member { room, address } => {
+                payload.push(2);
+                push_str(&mut payload, room);
+                push_str(&mut payload, address);
+            }
+            SnapshotKey::Watch { watcher, target } => {
+                payload.push(3);
+                push_str(&mut payload, watcher);
+                push_str(&mut payload, target);
+            }
+        }
+        let tag = self
+            .mac("snapshot-page", &Topic::Fact, &payload)
+            .finalize()
+            .into_bytes();
+        URL_SAFE_NO_PAD.encode([payload.as_slice(), tag.as_slice()].concat())
+    }
+
+    pub fn snapshot_page(&self, token: &str) -> Result<SnapshotCursor> {
+        let bad =
+            || Fault::usage("The snapshot page cursor is invalid or was issued for another store.");
+        if token.is_empty() || token.len() > MAX_SNAPSHOT_PAGE_TOKEN {
+            return Err(bad());
+        }
+        let bytes = URL_SAFE_NO_PAD.decode(token).map_err(|_| bad())?;
+        let payload_len = bytes.len().checked_sub(SNAPSHOT_TAG_LEN).ok_or_else(bad)?;
+        let (payload, tag) = bytes.split_at(payload_len);
+        self.mac("snapshot-page", &Topic::Fact, payload)
+            .verify_slice(tag)
+            .map_err(|_| bad())?;
+        let (header, mut rest) = payload.split_at_checked(17).ok_or_else(bad)?;
+        let watermark = Position {
+            rev: i64::from_be_bytes(header[0..8].try_into().expect("8-byte rev")),
+            ordinal: i64::from_be_bytes(header[8..16].try_into().expect("8-byte ordinal")),
+        };
+        let last = match header[16] {
+            0 => SnapshotKey::Session(take_str(&mut rest).ok_or_else(bad)?),
+            1 => SnapshotKey::Room(take_str(&mut rest).ok_or_else(bad)?),
+            2 => SnapshotKey::Member {
+                room: take_str(&mut rest).ok_or_else(bad)?,
+                address: take_str(&mut rest).ok_or_else(bad)?,
+            },
+            3 => SnapshotKey::Watch {
+                watcher: take_str(&mut rest).ok_or_else(bad)?,
+                target: take_str(&mut rest).ok_or_else(bad)?,
+            },
+            _ => return Err(bad()),
+        };
+        if !rest.is_empty() {
+            return Err(bad());
+        }
+        Ok(SnapshotCursor { watermark, last })
+    }
+
     pub fn active(&self, stream: &Stream, id: &Id, truncated: bool) -> Value {
         wire::notification(
             "notifications/events/active",
@@ -367,6 +436,21 @@ impl CursorCodec {
             truncated: false,
         })
     }
+}
+
+fn push_str(buf: &mut Vec<u8>, value: &str) {
+    let bytes = value.as_bytes();
+    let len = u16::try_from(bytes.len()).expect("snapshot key fits in u16");
+    buf.extend_from_slice(&len.to_be_bytes());
+    buf.extend_from_slice(bytes);
+}
+
+fn take_str(input: &mut &[u8]) -> Option<String> {
+    let (len_bytes, rest) = input.split_at_checked(2)?;
+    let len = usize::from(u16::from_be_bytes([len_bytes[0], len_bytes[1]]));
+    let (bytes, rest) = rest.split_at_checked(len)?;
+    *input = rest;
+    std::str::from_utf8(bytes).ok().map(str::to_owned)
 }
 
 fn timestamp(at: Millis) -> Result<String> {
@@ -506,5 +590,62 @@ mod tests {
         let witness = explore(true).expect_err("a missing generation fence must be observable");
         eprintln!("stale-callback witness: {witness:?}");
         assert!(matches!(witness.last(), Some(Step::Dispatch(_))));
+    }
+
+    #[test]
+    fn snapshot_page_cursor_roundtrips_and_rejects_tampered_foreign_or_cross_domain_tokens() {
+        use super::{CursorCodec, Kind, Position, SnapshotCursor, SnapshotKey};
+
+        let codec = CursorCodec::new("store-a", "/tmp/home-a");
+        let other_store = CursorCodec::new("store-b", "/tmp/home-a");
+        let other_path = CursorCodec::new("store-a", "/tmp/home-b");
+        let watermark = Position {
+            rev: 42,
+            ordinal: 3,
+        };
+        let cases = [
+            SnapshotKey::Session("pi-a12b".into()),
+            SnapshotKey::Room("dm:pi-a12b:pi-c34d".into()),
+            SnapshotKey::Member {
+                room: "team-alpha".into(),
+                address: "pi-a12b".into(),
+            },
+            SnapshotKey::Watch {
+                watcher: "pi-a12b".into(),
+                target: "pi-c34d".into(),
+            },
+        ];
+        for last in cases {
+            let cursor = SnapshotCursor { watermark, last };
+            let token = codec.issue_snapshot_page(&cursor);
+            assert_eq!(codec.snapshot_page(&token).unwrap(), cursor);
+            assert_eq!(
+                other_store.snapshot_page(&token).unwrap_err().kind,
+                Kind::Usage
+            );
+            assert_eq!(
+                other_path.snapshot_page(&token).unwrap_err().kind,
+                Kind::Usage
+            );
+
+            let mut tampered = token.clone();
+            tampered.replace_range(..1, if tampered.starts_with('A') { "B" } else { "A" });
+            assert_eq!(
+                codec.snapshot_page(&tampered).unwrap_err().kind,
+                Kind::Usage
+            );
+        }
+
+        let fact_cursor = codec.snapshot_cursor(watermark);
+        assert_eq!(
+            codec.snapshot_page(&fact_cursor).unwrap_err().kind,
+            Kind::Usage
+        );
+        assert_eq!(codec.snapshot_page("").unwrap_err().kind, Kind::Usage);
+        assert_eq!(
+            codec.snapshot_page(&"A".repeat(513)).unwrap_err().kind,
+            Kind::Usage
+        );
+        assert_eq!(codec.snapshot_page("!!!").unwrap_err().kind, Kind::Usage);
     }
 }

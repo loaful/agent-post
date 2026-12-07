@@ -280,7 +280,7 @@ const METHODS: &[Method] = &[
     Method {
         name: "ap.snapshot",
         summary: "Read a consistent operator snapshot",
-        fields: &[],
+        fields: &["limit", "page_cursor"],
     },
     Method {
         name: "ap.stop",
@@ -342,7 +342,7 @@ pub fn openrpc() -> Value {
                 "offset" | "limit" | "after" | "heartbeatMs" | "maxAgeMs" | "maxEvents" | "generation" => json!({"type":"integer","minimum":0}),
                 "arguments" | "_meta" => json!({"type":"object"}),
                 "mentions" | "ids" => json!({"type":"array","items":{"type":"string"}}),
-                "cursor" => json!({"type":["string","null"]}),
+                "cursor" | "page_cursor" => json!({"type":["string","null"]}),
                 _ => json!({"type":"string"}),
             };
             json!({"name":name,"required":field.ends_with('!'),"schema":schema})

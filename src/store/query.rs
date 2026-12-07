@@ -7,6 +7,30 @@ const POST_FIELDS: &str =
     "p.id,p.room,p.seq,p.rev,p.ordinal,coalesce(s.address,'system'),p.body,p.reply_to,p.at";
 const AUTHOR: &str = "LEFT JOIN session s ON s.id=p.author";
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SnapshotKey {
+    Session(String),
+    Room(String),
+    Member { room: String, address: String },
+    Watch { watcher: String, target: String },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SnapshotCursor {
+    pub watermark: Position,
+    pub last: SnapshotKey,
+}
+
+#[derive(Debug)]
+pub struct SnapshotPage {
+    pub watermark: Position,
+    pub sessions: Vec<Value>,
+    pub rooms: Vec<Value>,
+    pub members: Vec<Value>,
+    pub watches: Vec<Value>,
+    pub next: Option<SnapshotCursor>,
+}
+
 #[cfg(test)]
 #[derive(Debug)]
 pub struct IssuedPage {
@@ -197,35 +221,142 @@ impl Store {
         )
     }
 
+    #[cfg(test)]
     pub fn snapshot(&self) -> Result<Value> {
+        let page = self.snapshot_page(None, None)?;
+        Ok(json!({
+            "watermark": page.watermark,
+            "sessions": page.sessions,
+            "rooms": page.rooms,
+            "members": page.members,
+            "watches": page.watches,
+        }))
+    }
+
+    pub fn snapshot_page(
+        &self,
+        after: Option<&SnapshotCursor>,
+        limit: Option<usize>,
+    ) -> Result<SnapshotPage> {
+        if limit == Some(0) {
+            return Err(Fault::usage("Set limit from 1 to 256."));
+        }
         let tx = self.db.unchecked_transaction()?;
-        let members = json_rows(
-            &tx,
-            "SELECT json_object('room',m.room,'address',s.address,'joined_rev',m.joined_rev) FROM member m JOIN session s ON s.id=m.session WHERE m.left_rev IS NULL ORDER BY m.room,s.address",
-        )?;
-        let rooms = json_rows(
-            &tx,
-            "SELECT json_object('id',id,'kind',kind) FROM room ORDER BY id",
-        )?;
-        let watches = json_rows(
-            &tx,
-            "SELECT json_object('watcher',a.address,'target',b.address) FROM watch w JOIN session a ON a.id=w.watcher JOIN session b ON b.id=w.target ORDER BY a.address,b.address",
-        )?;
-        let snapshot = json!({"watermark":self.head()?,"sessions":self.who(None,None,0,-1)?.items,"rooms":rooms,"members":members,"watches":watches});
+        let watermark = head_in(&tx)?;
+        if let Some(cursor) = after
+            && cursor.watermark != watermark
+        {
+            return Err(Fault::new(
+                Kind::Conflict,
+                "The store changed while reading the snapshot. Restart ap.snapshot from the beginning.",
+            ));
+        }
+        let after_key = after.map(|cursor| &cursor.last);
+        let mut remaining = limit;
+        let mut truncated = false;
+        let mut last = None;
+
+        let sessions = match after_key {
+            None => take_section(
+                snapshot_sessions(&tx, None, fetch_limit(remaining))?,
+                &mut remaining,
+                &mut truncated,
+                &mut last,
+                SnapshotKey::Session,
+            ),
+            Some(SnapshotKey::Session(address)) => take_section(
+                snapshot_sessions(&tx, Some(address), fetch_limit(remaining))?,
+                &mut remaining,
+                &mut truncated,
+                &mut last,
+                SnapshotKey::Session,
+            ),
+            _ => Vec::new(),
+        };
+
+        let rooms = if truncated {
+            Vec::new()
+        } else {
+            match after_key {
+                None | Some(SnapshotKey::Session(_)) => take_section(
+                    snapshot_rooms(&tx, None, fetch_limit(remaining))?,
+                    &mut remaining,
+                    &mut truncated,
+                    &mut last,
+                    SnapshotKey::Room,
+                ),
+                Some(SnapshotKey::Room(id)) => take_section(
+                    snapshot_rooms(&tx, Some(id), fetch_limit(remaining))?,
+                    &mut remaining,
+                    &mut truncated,
+                    &mut last,
+                    SnapshotKey::Room,
+                ),
+                _ => Vec::new(),
+            }
+        };
+
+        let members = if truncated {
+            Vec::new()
+        } else {
+            match after_key {
+                None | Some(SnapshotKey::Session(_)) | Some(SnapshotKey::Room(_)) => take_section(
+                    snapshot_members(&tx, None, fetch_limit(remaining))?,
+                    &mut remaining,
+                    &mut truncated,
+                    &mut last,
+                    |(room, address)| SnapshotKey::Member { room, address },
+                ),
+                Some(SnapshotKey::Member { room, address }) => take_section(
+                    snapshot_members(&tx, Some((room, address)), fetch_limit(remaining))?,
+                    &mut remaining,
+                    &mut truncated,
+                    &mut last,
+                    |(room, address)| SnapshotKey::Member { room, address },
+                ),
+                _ => Vec::new(),
+            }
+        };
+
+        let watches = if truncated {
+            Vec::new()
+        } else {
+            match after_key {
+                Some(SnapshotKey::Watch { watcher, target }) => take_section(
+                    snapshot_watches(&tx, Some((watcher, target)), fetch_limit(remaining))?,
+                    &mut remaining,
+                    &mut truncated,
+                    &mut last,
+                    |(watcher, target)| SnapshotKey::Watch { watcher, target },
+                ),
+                _ => take_section(
+                    snapshot_watches(&tx, None, fetch_limit(remaining))?,
+                    &mut remaining,
+                    &mut truncated,
+                    &mut last,
+                    |(watcher, target)| SnapshotKey::Watch { watcher, target },
+                ),
+            }
+        };
+
         tx.commit()?;
-        Ok(snapshot)
+        let next = if truncated {
+            last.map(|last| SnapshotCursor { watermark, last })
+        } else {
+            None
+        };
+        Ok(SnapshotPage {
+            watermark,
+            sessions,
+            rooms,
+            members,
+            watches,
+            next,
+        })
     }
 
     pub fn head(&self) -> Result<Position> {
-        Ok(self
-            .db
-            .query_row(
-                "SELECT rev,ordinal FROM change ORDER BY rev DESC,ordinal DESC LIMIT 1",
-                [],
-                position_row,
-            )
-            .optional()?
-            .unwrap_or_default())
+        head_in(&self.db)
     }
 
     pub fn floor(&self) -> Result<Position> {
@@ -269,11 +400,182 @@ impl Store {
     }
 }
 
-fn json_rows(db: &Connection, sql: &str) -> Result<Vec<Value>> {
-    strings(db, sql, [])?
-        .iter()
-        .map(|item| Ok(serde_json::from_str(item)?))
-        .collect()
+fn head_in(db: &Connection) -> Result<Position> {
+    Ok(db
+        .query_row(
+            "SELECT rev,ordinal FROM change ORDER BY rev DESC,ordinal DESC LIMIT 1",
+            [],
+            position_row,
+        )
+        .optional()?
+        .unwrap_or_default())
+}
+
+fn fetch_limit(remaining: Option<usize>) -> i64 {
+    remaining.map_or(-1, |budget| (budget as i64).saturating_add(1))
+}
+
+fn take_section<K>(
+    mut rows: Vec<(K, Value)>,
+    remaining: &mut Option<usize>,
+    truncated: &mut bool,
+    last: &mut Option<SnapshotKey>,
+    into_key: impl FnOnce(K) -> SnapshotKey,
+) -> Vec<Value> {
+    if let Some(budget) = remaining.as_mut() {
+        if rows.len() > *budget {
+            *truncated = true;
+            rows.truncate(*budget);
+        }
+        *budget -= rows.len();
+    }
+    let mut items = Vec::with_capacity(rows.len());
+    let mut tail = None;
+    for (key, value) in rows {
+        tail = Some(key);
+        items.push(value);
+    }
+    if let Some(key) = tail {
+        *last = Some(into_key(key));
+    }
+    items
+}
+
+fn snapshot_sessions(
+    db: &Connection,
+    after: Option<&str>,
+    limit: i64,
+) -> Result<Vec<(String, Value)>> {
+    let sql = if after.is_some() {
+        "SELECT s.address, a.session IS NOT NULL, a.detached_at
+         FROM session s
+         LEFT JOIN attachment a ON a.session = s.id
+         WHERE s.address > ?1
+         ORDER BY s.address
+         LIMIT ?2"
+    } else {
+        "SELECT s.address, a.session IS NOT NULL, a.detached_at
+         FROM session s
+         LEFT JOIN attachment a ON a.session = s.id
+         ORDER BY s.address
+         LIMIT ?1"
+    };
+    let mut query = db.prepare_cached(sql)?;
+    let map_row = |row: &rusqlite::Row<'_>| {
+        let address: String = row.get(0)?;
+        let attached: bool = row.get(1)?;
+        let detached_at: Option<Millis> = row.get(2)?;
+        let reach = match (attached, detached_at) {
+            (false, _) => Reachability::Unknown,
+            (true, None) => Reachability::Connected,
+            (true, Some(since)) => Reachability::Disconnected { since },
+        };
+        let value = json!({"address": address, "caller": false, "reachability": reach});
+        Ok((address, value))
+    };
+    let rows = if let Some(after) = after {
+        query.query_map(params![after, limit], map_row)?
+    } else {
+        query.query_map(params![limit], map_row)?
+    };
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+fn snapshot_rooms(
+    db: &Connection,
+    after: Option<&str>,
+    limit: i64,
+) -> Result<Vec<(String, Value)>> {
+    let sql = if after.is_some() {
+        "SELECT id, kind FROM room WHERE id > ?1 ORDER BY id LIMIT ?2"
+    } else {
+        "SELECT id, kind FROM room ORDER BY id LIMIT ?1"
+    };
+    let mut query = db.prepare_cached(sql)?;
+    let map_row = |row: &rusqlite::Row<'_>| {
+        let id: String = row.get(0)?;
+        let kind: String = row.get(1)?;
+        let value = json!({"id": id, "kind": kind});
+        Ok((id, value))
+    };
+    let rows = if let Some(after) = after {
+        query.query_map(params![after, limit], map_row)?
+    } else {
+        query.query_map(params![limit], map_row)?
+    };
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+fn snapshot_members(
+    db: &Connection,
+    after: Option<(&str, &str)>,
+    limit: i64,
+) -> Result<Vec<((String, String), Value)>> {
+    let sql = if after.is_some() {
+        "SELECT m.room, s.address, m.joined_rev
+         FROM member m
+         JOIN session s ON s.id = m.session
+         WHERE m.left_rev IS NULL AND (m.room, s.address) > (?1, ?2)
+         ORDER BY m.room, s.address
+         LIMIT ?3"
+    } else {
+        "SELECT m.room, s.address, m.joined_rev
+         FROM member m
+         JOIN session s ON s.id = m.session
+         WHERE m.left_rev IS NULL
+         ORDER BY m.room, s.address
+         LIMIT ?1"
+    };
+    let mut query = db.prepare_cached(sql)?;
+    let map_row = |row: &rusqlite::Row<'_>| {
+        let room: String = row.get(0)?;
+        let address: String = row.get(1)?;
+        let joined_rev: i64 = row.get(2)?;
+        let value = json!({"room": room, "address": address, "joined_rev": joined_rev});
+        Ok(((room, address), value))
+    };
+    let rows = if let Some((room, address)) = after {
+        query.query_map(params![room, address, limit], map_row)?
+    } else {
+        query.query_map(params![limit], map_row)?
+    };
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+fn snapshot_watches(
+    db: &Connection,
+    after: Option<(&str, &str)>,
+    limit: i64,
+) -> Result<Vec<((String, String), Value)>> {
+    let sql = if after.is_some() {
+        "SELECT a.address, b.address
+         FROM watch w
+         JOIN session a ON a.id = w.watcher
+         JOIN session b ON b.id = w.target
+         WHERE (a.address, b.address) > (?1, ?2)
+         ORDER BY a.address, b.address
+         LIMIT ?3"
+    } else {
+        "SELECT a.address, b.address
+         FROM watch w
+         JOIN session a ON a.id = w.watcher
+         JOIN session b ON b.id = w.target
+         ORDER BY a.address, b.address
+         LIMIT ?1"
+    };
+    let mut query = db.prepare_cached(sql)?;
+    let map_row = |row: &rusqlite::Row<'_>| {
+        let watcher: String = row.get(0)?;
+        let target: String = row.get(1)?;
+        let value = json!({"watcher": watcher, "target": target});
+        Ok(((watcher, target), value))
+    };
+    let rows = if let Some((watcher, target)) = after {
+        query.query_map(params![watcher, target, limit], map_row)?
+    } else {
+        query.query_map(params![limit], map_row)?
+    };
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 fn posts(db: &Connection, sql: &str, values: impl rusqlite::Params) -> Result<Vec<Post>> {

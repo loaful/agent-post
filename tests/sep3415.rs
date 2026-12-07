@@ -412,6 +412,8 @@ fn operator_snapshot_replay_and_restart_preserve_scopes() {
     let bob_address = join(&mut bob, "team");
     let snapshot = op.call("ap.snapshot", json!({}));
     assert_eq!(snapshot["rooms"][0]["id"], "team");
+    assert_eq!(snapshot["truncated"], false);
+    assert!(snapshot["next_page_cursor"].is_null());
     assert_eq!(
         op.call("events/list", json!({}))["events"][0]["name"],
         "fact"
@@ -861,6 +863,367 @@ fn operator_relay_auto_starts_reads_streams_facts_denies_writes_and_supports_one
         assert!(Instant::now() < deadline, "daemon did not stop");
         thread::sleep(Duration::from_millis(10));
     }
+}
+
+#[test]
+fn operator_snapshot_paginates_large_store_under_frame_limit_and_detects_conflicts() {
+    let mut service = Service::new();
+    let mut alice = service.cli("pi:alice");
+    let mut bob = service.cli("pi:bob");
+    let mut op = service.peer("operator", None);
+
+    let alice_address = join(&mut alice, "seed-team");
+    let bob_address = join(&mut bob, "seed-team");
+    alice.call("ap.watch", json!({"target": bob_address}));
+    bob.call("ap.watch", json!({"target": alice_address}));
+
+    let small = op.call("ap.snapshot", json!({}));
+    assert_eq!(small["truncated"], false);
+    assert!(small["next_page_cursor"].is_null());
+    assert_eq!(
+        op.call(
+            "events/poll",
+            json!({"name": "fact", "cursor": small["cursor"]})
+        )["truncated"],
+        false
+    );
+
+    let discover = op.call("rpc.discover", json!({}));
+    let snapshot_method = discover["methods"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|method| method["name"] == "ap.snapshot")
+        .unwrap();
+    let param_names: Vec<_> = snapshot_method["params"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|param| param["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(param_names, vec!["limit", "page_cursor"]);
+
+    drop(op);
+    drop(bob);
+    drop(alice);
+    service.crash();
+
+    // Seed 3,000 distinct room joins plus extra sessions and watches so unpaginated
+    // ap.snapshot {} exceeds the 512 KiB wire frame cap.
+    const EXTRA_ROOMS: usize = 3_000;
+    const EXTRA_SESSIONS: usize = 20;
+    const EXTRA_WATCHES: usize = 20;
+    {
+        let db = rusqlite::Connection::open(service.tmp.path().join("db/post.db")).unwrap();
+        let tx = db.unchecked_transaction().unwrap();
+        let mut rev: i64 = tx
+            .query_row("SELECT rev FROM state", [], |row| row.get(0))
+            .unwrap();
+        for index in 0..EXTRA_SESSIONS {
+            let session_id = format!("pi:bulk-{index:04}");
+            let address = format!("pi-z{:03}", index);
+            tx.execute(
+                "INSERT INTO session(id, address) VALUES (?1, ?2)",
+                rusqlite::params![session_id, address],
+            )
+            .unwrap();
+        }
+        for index in 0..EXTRA_ROOMS {
+            rev += 1;
+            let room_id =
+                format!("bulk-room-exceeding-single-frame-snapshot-limit-section-{index:04}");
+            let session_id = format!("pi:bulk-{:04}", index % EXTRA_SESSIONS);
+            tx.execute(
+                "INSERT INTO room(id, kind) VALUES (?1, 'team')",
+                rusqlite::params![room_id],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO member(room, session, joined_rev, left_rev) VALUES (?1, ?2, ?3, NULL)",
+                rusqlite::params![room_id, session_id, rev],
+            )
+            .unwrap();
+        }
+        for index in 0..EXTRA_WATCHES {
+            let watcher = format!("pi:bulk-{index:04}");
+            let target = format!("pi:bulk-{:04}", (index + 1) % EXTRA_SESSIONS);
+            tx.execute(
+                "INSERT INTO watch(watcher, target) VALUES (?1, ?2)",
+                rusqlite::params![watcher, target],
+            )
+            .unwrap();
+        }
+        rev += 1;
+        tx.execute("UPDATE state SET rev = ?1", rusqlite::params![rev])
+            .unwrap();
+        tx.execute(
+            "INSERT INTO change(rev, ordinal, kind, room, ref, at) VALUES (?1, 1, 'join', 'seed-team', ?2, 1000)",
+            rusqlite::params![rev, alice_address],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+
+    service.start();
+    let mut op = service.peer("operator", None);
+    let mut alice = service.cli("pi:alice");
+
+    let unpaged = op.response("ap.snapshot", json!({}));
+    assert_eq!(unpaged["error"]["code"], -32602);
+    assert!(
+        unpaged["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("frame limit"),
+        "expected frame limit error on unpaginated 2,700+ membership snapshot, got: {unpaged}"
+    );
+
+    let mut all_sessions = Vec::new();
+    let mut all_rooms = Vec::new();
+    let mut all_members = Vec::new();
+    let mut all_watches = Vec::new();
+    let mut page_cursor: Option<String> = None;
+    let mut watermark: Option<Value> = None;
+    let mut fact_cursor: Option<String> = None;
+    let mut pages = 0usize;
+    let mut max_frame_bytes = 0usize;
+    let mut first_page_token = None;
+
+    loop {
+        let params = match (&page_cursor, pages) {
+            (None, _) => json!({"limit": 256}),
+            // Verify omitting limit on a continuation call uses the bounded default.
+            (Some(token), 1) => json!({"page_cursor": token}),
+            (Some(token), _) => json!({"limit": 256, "page_cursor": token}),
+        };
+        let response = op.response("ap.snapshot", params);
+        assert!(
+            response.get("error").is_none(),
+            "paginated snapshot failed on page {pages}: {response}"
+        );
+        let frame_bytes = serde_json::to_vec(&response).unwrap().len();
+        max_frame_bytes = max_frame_bytes.max(frame_bytes);
+        assert!(
+            frame_bytes < 512 * 1024,
+            "page {pages} exceeded 512 KiB frame limit: {frame_bytes}"
+        );
+
+        let result = &response["result"];
+        let page_sessions = result["sessions"].as_array().unwrap();
+        let page_rooms = result["rooms"].as_array().unwrap();
+        let page_members = result["members"].as_array().unwrap();
+        let page_watches = result["watches"].as_array().unwrap();
+        let page_rows =
+            page_sessions.len() + page_rooms.len() + page_members.len() + page_watches.len();
+        assert!(
+            (1..=256).contains(&page_rows),
+            "unexpected row count {page_rows} on page {pages}"
+        );
+
+        if let Some(expected) = &watermark {
+            assert_eq!(&result["watermark"], expected);
+        } else {
+            watermark = Some(result["watermark"].clone());
+        }
+        let cursor = result["cursor"].as_str().unwrap().to_owned();
+        if let Some(expected) = &fact_cursor {
+            assert_eq!(&cursor, expected);
+        } else {
+            fact_cursor = Some(cursor);
+        }
+
+        all_sessions.extend(page_sessions.iter().cloned());
+        all_rooms.extend(page_rooms.iter().cloned());
+        all_members.extend(page_members.iter().cloned());
+        all_watches.extend(page_watches.iter().cloned());
+        pages += 1;
+
+        if result["truncated"] == true {
+            let next = result["next_page_cursor"].as_str().unwrap().to_owned();
+            if first_page_token.is_none() {
+                first_page_token = Some(next.clone());
+            }
+            page_cursor = Some(next);
+        } else {
+            assert_eq!(result["truncated"], false);
+            assert!(result["next_page_cursor"].is_null());
+            break;
+        }
+    }
+
+    assert!(pages > 10, "expected multi-page scan, got {pages}");
+    assert_eq!(all_sessions.len(), 2 + EXTRA_SESSIONS);
+    assert_eq!(all_rooms.len(), 1 + EXTRA_ROOMS);
+    assert_eq!(all_members.len(), 2 + EXTRA_ROOMS);
+    assert_eq!(all_watches.len(), 2 + EXTRA_WATCHES);
+
+    let session_keys: std::collections::BTreeSet<_> = all_sessions
+        .iter()
+        .map(|row| row["address"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(session_keys.len(), all_sessions.len());
+    assert!(
+        all_sessions
+            .windows(2)
+            .all(|pair| pair[0]["address"].as_str() < pair[1]["address"].as_str())
+    );
+
+    let room_keys: std::collections::BTreeSet<_> = all_rooms
+        .iter()
+        .map(|row| row["id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(room_keys.len(), all_rooms.len());
+    assert!(
+        all_rooms
+            .windows(2)
+            .all(|pair| pair[0]["id"].as_str() < pair[1]["id"].as_str())
+    );
+
+    let member_keys: std::collections::BTreeSet<_> = all_members
+        .iter()
+        .map(|row| {
+            (
+                row["room"].as_str().unwrap().to_owned(),
+                row["address"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(member_keys.len(), all_members.len());
+    assert!(all_members.windows(2).all(|pair| {
+        (pair[0]["room"].as_str(), pair[0]["address"].as_str())
+            < (pair[1]["room"].as_str(), pair[1]["address"].as_str())
+    }));
+
+    let watch_keys: std::collections::BTreeSet<_> = all_watches
+        .iter()
+        .map(|row| {
+            (
+                row["watcher"].as_str().unwrap().to_owned(),
+                row["target"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(watch_keys.len(), all_watches.len());
+    assert!(all_watches.windows(2).all(|pair| {
+        (pair[0]["watcher"].as_str(), pair[0]["target"].as_str())
+            < (pair[1]["watcher"].as_str(), pair[1]["target"].as_str())
+    }));
+
+    // Verify invalid limits, unknown fields, malformed/tampered/cross-domain/foreign tokens.
+    let valid_token = first_page_token.unwrap();
+    let fact_cursor = fact_cursor.unwrap();
+    for bad_params in [
+        json!({"limit": 0}),
+        json!({"limit": -1}),
+        json!({"limit": 257}),
+        json!({"cursor": valid_token}),
+        json!({"page_cursor": ""}),
+        json!({"page_cursor": "not-a-valid-token"}),
+        json!({"page_cursor": fact_cursor}),
+    ] {
+        let err = op.response("ap.snapshot", bad_params);
+        assert_eq!(err["error"]["code"], -32602, "expected -32602 for {err}");
+        assert_eq!(err["error"]["data"]["kind"], "usage");
+    }
+
+    let mut tampered = valid_token.clone();
+    tampered.replace_range(..1, if tampered.starts_with('A') { "B" } else { "A" });
+    let tampered_err = op.response("ap.snapshot", json!({"page_cursor": tampered}));
+    assert_eq!(tampered_err["error"]["code"], -32602);
+    assert_eq!(tampered_err["error"]["data"]["kind"], "usage");
+
+    let other_service = Service::new();
+    let mut other_cli = other_service.cli("pi:other");
+    join(&mut other_cli, "other-room");
+    let mut other_op = other_service.peer("operator", None);
+    let foreign_page = other_op.call("ap.snapshot", json!({"limit": 1}));
+    let foreign_token = foreign_page["next_page_cursor"].as_str().unwrap();
+    let foreign_err = op.response("ap.snapshot", json!({"page_cursor": foreign_token}));
+    assert_eq!(foreign_err["error"]["code"], -32602);
+    assert_eq!(foreign_err["error"]["data"]["kind"], "usage");
+
+    // Verify fact cursor from paginated snapshot works with events/poll(name="fact").
+    let before_poll = op.call(
+        "events/poll",
+        json!({"name": "fact", "cursor": fact_cursor}),
+    );
+    assert_eq!(before_poll["truncated"], false);
+    assert_eq!(before_poll["events"], json!([]));
+
+    // Concurrent mutation between pages must return Conflict (-32005), and restarting succeeds.
+    let stale_page_1 = op.call("ap.snapshot", json!({"limit": 256}));
+    let stale_token = stale_page_1["next_page_cursor"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let old_rev = stale_page_1["watermark"]["rev"].as_i64().unwrap();
+
+    join(&mut alice, "after-page-one");
+    post(&mut alice, "seed-team", &bob_address, "concurrent write");
+
+    let conflict = op.response(
+        "ap.snapshot",
+        json!({"limit": 256, "page_cursor": stale_token}),
+    );
+    assert_eq!(conflict["error"]["code"], -32005);
+    assert_eq!(conflict["error"]["data"]["kind"], "conflict");
+    assert!(
+        conflict["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Restart"),
+        "expected restart message in conflict: {conflict}"
+    );
+
+    let after_poll = op.call(
+        "events/poll",
+        json!({"name": "fact", "cursor": fact_cursor}),
+    );
+    assert_eq!(after_poll["truncated"], false);
+    assert!(
+        after_poll["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["data"]["kind"] == "post")
+    );
+
+    // Restarting from page 1 scans cleanly to completion at the new watermark.
+    let mut restarted_rooms = Vec::new();
+    let mut next = None;
+    let mut new_rev = None;
+    loop {
+        let params = match &next {
+            None => json!({"limit": 256}),
+            Some(token) => json!({"limit": 256, "page_cursor": token}),
+        };
+        let page = op.call("ap.snapshot", params);
+        let rev = page["watermark"]["rev"].as_i64().unwrap();
+        assert!(rev > old_rev);
+        if let Some(expected) = new_rev {
+            assert_eq!(rev, expected);
+        } else {
+            new_rev = Some(rev);
+        }
+        restarted_rooms.extend(
+            page["rooms"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["id"].as_str().unwrap().to_owned()),
+        );
+        if page["truncated"] == true {
+            next = Some(page["next_page_cursor"].as_str().unwrap().to_owned());
+        } else {
+            break;
+        }
+    }
+    assert_eq!(restarted_rooms.len(), 2 + EXTRA_ROOMS);
+    assert!(restarted_rooms.iter().any(|id| id == "after-page-one"));
+    eprintln!(
+        "paginated snapshot: {pages} pages, max frame {max_frame_bytes} bytes (< 524288), {} memberships, conflict + restart verified",
+        all_members.len()
+    );
 }
 
 struct BoundedPipe(ChildStdout);

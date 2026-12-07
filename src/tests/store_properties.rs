@@ -332,3 +332,82 @@ fn leave_emits_one_notice_in_the_selected_room() {
     assert_eq!(red.items[1].mentions, [alice_address]);
     assert_eq!(store.history(Some(&alice), "blue", 0, 10).unwrap().total, 0);
 }
+
+#[test]
+fn paginated_snapshot_matches_full_snapshot_across_section_boundaries_and_conflicts() {
+    let mut store = Store::open(Path::new(":memory:")).unwrap();
+    let (alice, bob, carol) = (principal("alice"), principal("bob"), principal("carol"));
+    let alice_addr = join(&mut store, &alice, "alpha");
+    let bob_addr = join(&mut store, &bob, "alpha");
+    let carol_addr = join(&mut store, &carol, "beta");
+    join(&mut store, &alice, "beta");
+    join(&mut store, &bob, "beta");
+    store.leave(&bob, "beta", 10, false).unwrap();
+    store.attached(&alice, 11).unwrap();
+    store.attached(&bob, 12).unwrap();
+    store.detached(&bob, 13).unwrap();
+    store
+        .post(&alice, input(&format!("@{bob_addr}"), &[]), 14, false)
+        .unwrap();
+    store.watch(&alice, &bob_addr, false, 15, false).unwrap();
+    store.watch(&alice, &carol_addr, false, 16, false).unwrap();
+    store.watch(&carol, &alice_addr, false, 17, false).unwrap();
+
+    let full = store.snapshot().unwrap();
+    assert_eq!(
+        store.snapshot_page(None, Some(0)).unwrap_err().kind,
+        Kind::Usage
+    );
+
+    for page_size in [1, 2, 3, 5, 7, 256] {
+        let mut sessions = Vec::new();
+        let mut rooms = Vec::new();
+        let mut members = Vec::new();
+        let mut watches = Vec::new();
+        let mut cursor = None;
+        let mut watermark = None;
+        loop {
+            let page = store
+                .snapshot_page(cursor.as_ref(), Some(page_size))
+                .unwrap();
+            let count =
+                page.sessions.len() + page.rooms.len() + page.members.len() + page.watches.len();
+            assert!((1..=page_size).contains(&count));
+            if let Some(expected) = watermark {
+                assert_eq!(page.watermark, expected);
+            } else {
+                watermark = Some(page.watermark);
+            }
+            sessions.extend(page.sessions);
+            rooms.extend(page.rooms);
+            members.extend(page.members);
+            watches.extend(page.watches);
+            cursor = page.next;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(serde_json::json!(watermark.unwrap()), full["watermark"]);
+        assert_eq!(serde_json::Value::Array(sessions), full["sessions"]);
+        assert_eq!(serde_json::Value::Array(rooms), full["rooms"]);
+        assert_eq!(serde_json::Value::Array(members), full["members"]);
+        assert_eq!(serde_json::Value::Array(watches), full["watches"]);
+    }
+
+    let first = store.snapshot_page(None, Some(2)).unwrap();
+    let token = first.next.expect("first page must continue");
+    store
+        .post(&alice, input("alpha", &[&bob_addr]), 20, false)
+        .unwrap();
+    assert_eq!(
+        store.snapshot_page(Some(&token), Some(2)).unwrap_err().kind,
+        Kind::Conflict
+    );
+
+    let mut sessions_only = Store::open(Path::new(":memory:")).unwrap();
+    sessions_only.attached(&alice, 1).unwrap();
+    sessions_only.attached(&bob, 2).unwrap();
+    let exact = sessions_only.snapshot_page(None, Some(2)).unwrap();
+    assert_eq!(exact.sessions.len(), 2);
+    assert!(exact.next.is_none());
+}
